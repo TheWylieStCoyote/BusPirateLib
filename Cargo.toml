@@ -1,6 +1,17 @@
 [package]
-name = "BusPirateLib"
+name = "buspiratelib"
 version = "0.1.0"
 edition = "2024"
+description = "Host-side driver for the Bus Pirate 5/6 BPIO2 binary interface"
+license = "MIT"
 
 [dependencies]
+flatbuffers = "25"
+serialport = "4.9"
+thiserror = "2"
+embedded-hal = "1.0"
+cobs = "0.5"
+
+[lib]
+name = "buspiratelib"
+path = "src/lib.rs"

@@ -10,6 +10,8 @@
 //! the transport sets aside rather than mistaking for a reply. Drain them with
 //! [`Uart::read_async`].
 
+use std::collections::VecDeque;
+
 use crate::bpio_generated::bpio::ModeConfigurationT;
 use crate::device::BusPirate;
 use crate::error::{Error, Result};
@@ -93,8 +95,19 @@ impl UartConfig {
 ///
 /// Pins are TX on IO4, RX on IO5, and with flow control CTS on IO6 and RTS on
 /// IO7.
+///
+/// Implements [`embedded_io::Read`] and [`embedded_io::Write`], which is what
+/// generic byte-stream code expects since embedded-hal 1.0 dropped its own
+/// serial traits.
 pub struct Uart<'a> {
     bp: &'a mut BusPirate,
+    /// Bytes received but not yet handed to a caller.
+    ///
+    /// `embedded_io::Read` must return as soon as *any* data is available,
+    /// while BPIO2 only offers "read exactly N". Buffering bridges the two:
+    /// unsolicited data lands here in whole frames and is then drained in
+    /// whatever sizes the caller asks for.
+    rx: VecDeque<u8>,
 }
 
 impl<'a> Uart<'a> {
@@ -114,7 +127,10 @@ impl<'a> Uart<'a> {
         }
 
         bp.enter_mode(MODE_NAME, config.to_mode_configuration())?;
-        Ok(Self { bp })
+        Ok(Self {
+            bp,
+            rx: VecDeque::new(),
+        })
     }
 
     /// Transmit `data`.
@@ -166,6 +182,82 @@ fn fill(buf: &mut [u8], data: Vec<u8>) -> Result<()> {
     }
     buf.copy_from_slice(&data);
     Ok(())
+}
+
+// --- embedded-io --------------------------------------------------------
+
+impl embedded_io::Error for Error {
+    fn kind(&self) -> embedded_io::ErrorKind {
+        match self {
+            Error::Timeout => embedded_io::ErrorKind::TimedOut,
+            // embedded_io::ErrorKind has no From<std::io::ErrorKind>, so map
+            // the ones that carry the same meaning and widen the rest.
+            Error::Io(e) => match e.kind() {
+                std::io::ErrorKind::TimedOut => embedded_io::ErrorKind::TimedOut,
+                std::io::ErrorKind::NotFound => embedded_io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied => embedded_io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::BrokenPipe => embedded_io::ErrorKind::BrokenPipe,
+                std::io::ErrorKind::Interrupted => embedded_io::ErrorKind::Interrupted,
+                _ => embedded_io::ErrorKind::Other,
+            },
+            _ => embedded_io::ErrorKind::Other,
+        }
+    }
+}
+
+impl embedded_io::ErrorType for Uart<'_> {
+    type Error = Error;
+}
+
+impl embedded_io::Read for Uart<'_> {
+    /// Read what is available, blocking only until at least one byte is.
+    ///
+    /// Unsolicited frames are drained first, since they cost nothing. Only when
+    /// nothing is buffered does this fall back to asking the device for a
+    /// single byte — which is one round trip, so a caller reading a long
+    /// message byte-by-byte will be slow. Prefer [`Uart::read`] when the length
+    /// is known in advance; it fetches the whole lot in one exchange.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        if self.rx.is_empty() {
+            for frame in self.bp.take_async_data() {
+                self.rx.extend(frame);
+            }
+        }
+
+        // Still nothing, so block for the smallest amount that satisfies the
+        // contract rather than guessing at how much is coming.
+        if self.rx.is_empty() {
+            let one = self.bp.uart_exchange(&[], 1)?;
+            self.rx.extend(one);
+        }
+
+        let n = buf.len().min(self.rx.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = self.rx.pop_front().expect("length checked above");
+        }
+        Ok(n)
+    }
+}
+
+impl embedded_io::Write for Uart<'_> {
+    /// Transmits the whole buffer; short writes do not occur.
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.bp.uart_exchange(buf, 0)?;
+        Ok(buf.len())
+    }
+
+    /// A no-op: nothing is buffered on the host side, and the device has
+    /// already transmitted by the time a write returns.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

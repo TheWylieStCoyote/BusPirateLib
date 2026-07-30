@@ -10,7 +10,7 @@ use crate::led::{Led, LedType};
 use crate::logic::{Io, Pin};
 use crate::onewire::OneWire;
 use crate::power::{Power, PsuStatus};
-use crate::spi::{Spi, SpiConfig};
+use crate::spi::{Spi, SpiBusHandle, SpiConfig};
 use crate::transport::Transport;
 use crate::uart::{Uart, UartConfig};
 
@@ -458,9 +458,20 @@ impl BusPirate {
         I2c::new(self, config)
     }
 
-    /// Enter SPI mode and return a bus handle.
+    /// Enter SPI mode and return a handle that drives chip select for you,
+    /// implementing [`embedded_hal::spi::SpiDevice`].
     pub fn spi(&mut self, config: SpiConfig) -> Result<Spi<'_>> {
         Spi::new(self, config)
+    }
+
+    /// Enter SPI mode and return a CS-less bus handle, implementing
+    /// [`embedded_hal::spi::SpiBus`].
+    ///
+    /// Chip select is left alone, so something else must sequence it — see
+    /// [`SpiBusHandle`] for why that cannot be another pin on this same device.
+    /// Most callers want [`BusPirate::spi`] instead.
+    pub fn spi_bus(&mut self, config: SpiConfig) -> Result<SpiBusHandle<'_>> {
+        SpiBusHandle::new(self, config)
     }
 
     /// Power supply and pull-up control. Independent of the active bus mode.

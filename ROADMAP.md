@@ -14,7 +14,7 @@ rev 2.
 | Area | State |
 | --- | --- |
 | Modes | I2C, SPI, 1-Wire, UART, LED — every mode this firmware can enter |
-| `embedded-hal` 1.0 | `I2c`, `SpiDevice`, `OutputPin`/`InputPin`, `DelayNs` |
+| `embedded-hal` 1.0 | `I2c`, `SpiDevice`, `SpiBus`, `OutputPin`/`InputPin`, `DelayNs`, plus `embedded-io` for UART |
 | Python bindings | full parity, type stubs, `py.typed` |
 | Tests | 19 Rust (all offline), 36 Python (26 need hardware, auto-skip) |
 | CI | Rust + Python jobs, `-D warnings`; **never run — no git remote** |
@@ -123,6 +123,18 @@ Every further commit to `master` widens the gap.
   the commit messages. The LED one is a one-line fix that would let this crate
   delete a workaround.
 
+### Known-impossible, recorded so they are not re-attempted
+
+- **`pwm::SetDutyCycle`.** The frequency generator is terminal-only; BPIO2 has
+  no PWM, duty or frequency field and `bpio.c` has no handling for one.
+- **Multiple SPI slaves via `embedded-hal-bus`.** `SpiBusHandle` and `Pin` both
+  borrow the `BusPirate` mutably, so a bus and its chip-select pin cannot
+  coexist. Fixing it means offering a shared handle — `Rc<RefCell<BusPirate>>`
+  or similar — which is a real design change, not a missing impl. Until then
+  chip select must come from outside the device.
+- **`embedded_hal_async::digital::Wait`.** Edge detection would have to be
+  ~200 Hz polling, which would misrepresent what the hardware can do.
+
 ### Unexplored
 
 - **The on-board FAT16 disk.** Exposed over USB mass storage; `Status` reports
@@ -134,7 +146,6 @@ Every further commit to `master` widens the gap.
   from the terminal interface so devices are distinguishable at all, and
   driving many devices from one thread, which is the use case where the async
   branch would finally pay off.
-- **`embedded-hal-bus`**, to share one bus between several drivers.
 - **A codec fuzz target.** The parse path handles untrusted device input and has
   already produced `RangeOutOfBounds` from a corrupt frame.
 - **FALA** follow-along analyzer; **`hardware_bootloader`** to script firmware

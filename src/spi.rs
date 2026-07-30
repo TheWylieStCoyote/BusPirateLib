@@ -67,6 +67,21 @@ impl Default for SpiConfig {
     }
 }
 
+impl SpiConfig {
+    /// Translate into the wire-level mode configuration. Shared by [`Spi`] and
+    /// [`SpiBusHandle`] so the mapping lives in one place.
+    pub(crate) fn to_mode_configuration(self) -> ModeConfigurationT {
+        ModeConfigurationT {
+            speed: self.speed_hz,
+            data_bits: self.data_bits,
+            clock_polarity: self.mode.polarity(),
+            clock_phase: self.mode.phase(),
+            chip_select_idle: self.chip_select_idle_high,
+            ..Default::default()
+        }
+    }
+}
+
 /// An SPI bus with the Bus Pirate driving chip select.
 pub struct Spi<'a> {
     bp: &'a mut BusPirate,
@@ -86,17 +101,7 @@ impl<'a> Spi<'a> {
             });
         }
 
-        bp.enter_mode(
-            MODE_NAME,
-            ModeConfigurationT {
-                speed: config.speed_hz,
-                data_bits: config.data_bits,
-                clock_polarity: config.mode.polarity(),
-                clock_phase: config.mode.phase(),
-                chip_select_idle: config.chip_select_idle_high,
-                ..Default::default()
-            },
-        )?;
+        bp.enter_mode(MODE_NAME, config.to_mode_configuration())?;
 
         Ok(Self { bp })
     }
@@ -134,6 +139,87 @@ impl<'a> Spi<'a> {
         stop: bool,
     ) -> Result<Vec<u8>> {
         self.bp.spi_exchange(write, read_len, start, stop)
+    }
+}
+
+/// A CS-less view of the SPI bus, implementing [`embedded_hal::spi::SpiBus`].
+///
+/// [`Spi`] implements `SpiDevice`, which owns chip select and frames every
+/// transaction with it. This drives the clock and data lines *without* touching
+/// CS, for callers that sequence it themselves.
+///
+/// # This does not, on its own, give you multiple slaves
+///
+/// The obvious use — pair it with `embedded-hal-bus` and a CS from a spare IO
+/// pin — does not compile, and the reason is structural rather than an
+/// oversight. Both this handle and [`crate::logic::Pin`] borrow the same
+/// `BusPirate` mutably, so they cannot coexist. Sharing one device between a
+/// bus and a chip-select pin needs interior mutability, which this crate does
+/// not currently offer. See ROADMAP.md.
+///
+/// What it *is* good for: generic code that wants a bus rather than a device,
+/// and CS driven by something outside this Bus Pirate.
+pub struct SpiBusHandle<'a> {
+    bp: &'a mut BusPirate,
+}
+
+impl<'a> SpiBusHandle<'a> {
+    pub(crate) fn new(bp: &'a mut BusPirate, config: SpiConfig) -> Result<Self> {
+        let status = bp.status()?;
+        if !status
+            .modes_available
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(MODE_NAME))
+        {
+            return Err(Error::ModeUnavailable {
+                requested: MODE_NAME.to_string(),
+                available: status.modes_available,
+            });
+        }
+
+        bp.enter_mode(MODE_NAME, config.to_mode_configuration())?;
+        Ok(Self { bp })
+    }
+}
+
+impl ErrorType for SpiBusHandle<'_> {
+    type Error = Error;
+}
+
+impl embedded_hal::spi::SpiBus<u8> for SpiBusHandle<'_> {
+    /// Clock out `words.len()` bytes and capture what comes back. CS untouched.
+    fn read(&mut self, words: &mut [u8]) -> Result<()> {
+        let data = self.bp.spi_exchange(&[], words.len(), false, false)?;
+        if data.len() != words.len() {
+            return Err(Error::ShortRead {
+                got: data.len(),
+                expected: words.len(),
+            });
+        }
+        words.copy_from_slice(&data);
+        Ok(())
+    }
+
+    /// Clock out `words`, discarding what comes back. CS untouched.
+    fn write(&mut self, words: &[u8]) -> Result<()> {
+        self.bp.spi_exchange(words, 0, false, false)?;
+        Ok(())
+    }
+
+    /// Not expressible: BPIO2 carries a write buffer and a read *count*, so the
+    /// device always writes then reads. See the module docs.
+    fn transfer(&mut self, _read: &mut [u8], _write: &[u8]) -> Result<()> {
+        Err(Error::FullDuplexUnsupported)
+    }
+
+    fn transfer_in_place(&mut self, _words: &mut [u8]) -> Result<()> {
+        Err(Error::FullDuplexUnsupported)
+    }
+
+    /// Nothing is buffered on the host side — each call is a complete round
+    /// trip that the device has already acted on by the time it returns.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 

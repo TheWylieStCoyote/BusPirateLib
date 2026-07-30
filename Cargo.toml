@@ -10,6 +10,9 @@ flatbuffers = "25"
 serialport = { version = "4.9", features = ["usbportinfo-interface"] }
 thiserror = "2"
 embedded-hal = "1.0"
+# embedded-hal 1.0 dropped its serial traits in favour of embedded-io, which is
+# what generic byte-stream code now expects a UART to implement.
+embedded-io = "0.7"
 cobs = "0.5"
 # Facade only: compiles to a cheap level check when no logger is installed, so
 # it stays non-optional. Debugging this protocol without frame dumps is
@@ -26,6 +29,8 @@ python = ["dep:pyo3", "pyo3/extension-module"]
 [dev-dependencies]
 # So examples can surface the crate's logs via RUST_LOG.
 env_logger = "0.11"
+# Demonstrates sharing one bus between several drivers.
+embedded-hal-bus = "0.3"
 
 [lib]
 name = "buspiratelib"

@@ -4,8 +4,9 @@ Host-side Rust driver for the **Bus Pirate 5/6**, speaking the BPIO2 binary
 interface: FlatBuffers messages, COBS-framed, over the device's second USB CDC
 serial port.
 
-Implements `embedded-hal` 1.0 `I2c`, `SpiDevice`, `OutputPin`/`InputPin` and
-`DelayNs`, so existing driver crates work against hardware on your bench.
+Implements `embedded-hal` 1.0 `I2c`, `SpiDevice`, `SpiBus`, `OutputPin`/
+`InputPin` and `DelayNs`, plus `embedded-io` `Read`/`Write` for UART, so
+existing driver crates work against hardware on your bench.
 
 Outstanding work, known firmware quirks and verification gaps are tracked in
 [ROADMAP.md](ROADMAP.md).
@@ -182,14 +183,58 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | ----------- | ------ |
 | `device`    | Connection and port discovery, status queries, mode entry, bit order, reset |
 | `i2c`       | I2C master + `embedded_hal::i2c::I2c` |
-| `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
+| `spi`       | SPI master + `embedded_hal::spi::SpiDevice` and `SpiBus` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
-| `uart`      | UART, with unsolicited-receive handling |
+| `uart`      | UART + `embedded_io::{Read, Write}`, with unsolicited-receive handling |
 | `led`       | WS2812 / APA102 / on-board addressable LEDs |
 | `onewire`   | 1-Wire master, ROM commands, Dallas/Maxim CRC-8 |
 | `logic`     | Pin direction/level access, 8-channel ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
 | `raw`       | Generated FlatBuffers types, for anything unwrapped |
+
+## embedded-hal and embedded-io
+
+| Trait | Implemented on |
+| --- | --- |
+| `embedded_hal::i2c::I2c` | `I2c` |
+| `embedded_hal::spi::SpiDevice` | `Spi` — drives chip select for you |
+| `embedded_hal::spi::SpiBus` | `SpiBusHandle` — leaves chip select alone |
+| `embedded_hal::digital::{OutputPin, InputPin, StatefulOutputPin}` | `Pin` |
+| `embedded_hal::delay::DelayNs` | `Delay` |
+| `embedded_io::{Read, Write}` | `Uart` |
+
+`embedded-hal` 1.0 dropped its own serial traits, so a UART is expected to be an
+`embedded-io` byte stream — `Uart` implements both halves. `Read` buffers, so it
+returns as soon as anything is available rather than blocking for a full buffer:
+unsolicited data is drained first, and only an empty buffer falls back to
+requesting a single byte.
+
+### Sharing one bus between drivers
+
+`I2c` composes with the standard wrappers, so several drivers can share it:
+
+```rust
+let shared = RefCell::new(bp.i2c(I2cConfig::default())?);
+let mut sensor = RefCellDevice::new(&shared);
+let mut eeprom = RefCellDevice::new(&shared);
+```
+
+See `examples/shared_bus.rs`. Nothing extra is needed in this crate — it works
+because the `embedded-hal` impls are there.
+
+### What is not implemented, and why
+
+- **`pwm::SetDutyCycle`** — not expressible. The Bus Pirate *has* a frequency
+  generator, but it is a terminal command: BPIO2's schema has no PWM, duty or
+  frequency field, and `bpio.c` contains no handling for one. Use `G` on the
+  terminal.
+- **Multiple SPI slaves.** `SpiBusHandle` looks like it should pair with
+  `embedded-hal-bus` and a chip select from a spare IO pin, but that does not
+  compile: the bus handle and `Pin` both borrow the same `BusPirate` mutably.
+  Sharing one device between them needs interior mutability, which this crate
+  does not offer yet. Tracked in [ROADMAP.md](ROADMAP.md).
+- **`embedded_hal_async::digital::Wait`** — means "wake me on an edge". Polling
+  at ~200 Hz and calling it edge detection would misrepresent the hardware.
 
 ## Known limitations
 

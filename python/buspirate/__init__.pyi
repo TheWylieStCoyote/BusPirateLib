@@ -111,14 +111,28 @@ class Power:
         """Hand the LEDs back to the firmware's own effect."""
 
 class Pins:
-    """Pin direction/level access and ADC sampling."""
+    """Pin direction/level access and ADC sampling.
+
+    Every IO pin has its own analog input, so `adc_mv()` returns eight
+    simultaneous voltage readings from a single round trip. Measured against the
+    supply on a Bus Pirate 6, a driven pin reads within ~6 mV of the supply's
+    own measurement; a pin driven low reads a floor of about 25 mV, not zero.
+    """
 
     def set_direction(self, mask: int, direction: int) -> None: ...
     def write(self, mask: int, value: int) -> None: ...
     def set_pin(self, pin: int, high: bool) -> None: ...
     def read(self) -> int: ...
     def read_pin(self, pin: int) -> bool: ...
-    def adc_mv(self) -> list[int]: ...
+    def adc_mv(self) -> list[int]:
+        """All eight ADC readings, in millivolts."""
+
+    def adc_mv_pin(self, pin: int) -> int:
+        """One pin's ADC reading, in millivolts."""
+
+    def volts(self, pin: int) -> float:
+        """One pin's ADC reading, in volts."""
+
     def snapshot(self) -> PinState: ...
 
 class I2c:

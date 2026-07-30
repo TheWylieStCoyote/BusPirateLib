@@ -171,3 +171,49 @@ def test_mode_guard_covers_the_newer_modes(bp):
             with pytest.raises(buspirate.BusPirateError, match="already in"):
                 with other():
                     pass
+
+
+def test_adc_reads_all_eight_channels(bp):
+    mv = bp.pins.adc_mv()
+    assert len(mv) == 8
+    # Nothing should read above the supply's 5 V ceiling by any margin.
+    assert all(0 <= v < 6000 for v in mv), mv
+
+
+def test_adc_single_pin_matches_the_bulk_read(bp):
+    bulk = bp.pins.adc_mv()
+    for pin in range(8):
+        single = bp.pins.adc_mv_pin(pin)
+        # Separate round trips, so allow drift rather than demanding equality.
+        assert abs(single - bulk[pin]) < 200, f"pin {pin}: {single} vs {bulk[pin]}"
+        assert abs(bp.pins.volts(pin) - single / 1000.0) < 0.2
+
+
+def test_adc_rejects_an_out_of_range_pin(bp):
+    with pytest.raises(buspirate.DeviceError, match="out of range"):
+        bp.pins.adc_mv_pin(9)
+
+
+def test_adc_tracks_a_driven_pin(bp):
+    # Closed loop with nothing attached: power the rail, drive a pin, and check
+    # the ADC follows. This is what establishes the ADC is trustworthy at all.
+    bp.enter_mode("HiZ")
+    bp.power.enable(3300, 300)
+    try:
+        import time
+
+        bp.pins.set_pin(0, True)
+        time.sleep(0.15)
+        high = bp.pins.adc_mv_pin(0)
+
+        bp.pins.set_pin(0, False)
+        time.sleep(0.15)
+        low = bp.pins.adc_mv_pin(0)
+
+        psu = bp.power.measure().measured_mv
+        assert abs(high - psu) < 100, f"driven high {high} vs supply {psu}"
+        assert low < 200, f"driven low should be near ground, got {low}"
+        assert high - low > 2000, "driving the pin should move the ADC"
+    finally:
+        bp.power.disable()
+        bp.enter_mode("HiZ")

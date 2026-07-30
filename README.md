@@ -7,6 +7,9 @@ serial port.
 Implements `embedded-hal` 1.0 `I2c`, `SpiDevice`, `OutputPin`/`InputPin` and
 `DelayNs`, so existing driver crates work against hardware on your bench.
 
+Outstanding work, known firmware quirks and verification gaps are tracked in
+[ROADMAP.md](ROADMAP.md).
+
 ## Device setup
 
 BPIO2 has to be selected on the device before anything here will respond.
@@ -85,11 +88,15 @@ SUMP binmode.
 
 ## Verified hardware
 
-Tested against a **Bus Pirate 6**, hardware rev 6.2, firmware `main @ 985173b`
-(Jan 2026), BPIO 2.0: status round trip, I2C and SPI mode entry, write and
-write-then-read on both, transfer limits (512 B read/write, 640 B packet),
-programmable supply (3299 mV set → 3312 mV measured), pull-ups, I2C ACK/NAK
-detection, pin direction/value, and the 8-channel ADC.
+Tested against a **Bus Pirate 6**, hardware rev 6.2, firmware `d821f13`
+(May 2026), BPIO 2.0: status round trip; I2C, SPI, UART, 1-Wire and LED mode
+entry and transfers; transfer limits (512 B read/write, 640 B packet);
+programmable supply (3299 mV set → 3312 mV measured); pull-ups; I2C ACK/NAK
+detection; pin direction and level; and the 8-channel ADC verified against the
+supply to within ~6 mV.
+
+Not verified — see [ROADMAP.md](ROADMAP.md): I2C repeated-START, SPI
+full-duplex refusal, UART data reaching RX, and whether `is_async` ever fires.
 
 ## Python bindings
 
@@ -180,7 +187,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | `uart`      | UART, with unsolicited-receive handling |
 | `led`       | WS2812 / APA102 / on-board addressable LEDs |
 | `onewire`   | 1-Wire master, ROM commands, Dallas/Maxim CRC-8 |
-| `logic`     | Pin direction/level access, per-pin ADC, `embedded_hal::digital` pins, `DelayNs` |
+| `logic`     | Pin direction/level access, 8-channel ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
 | `raw`       | Generated FlatBuffers types, for anything unwrapped |
 
@@ -255,6 +262,34 @@ which blocks forever on a Linux `cdc_acm` tty whose peer isn't reading.
 **Baud rate.** USB CDC ignores the line rate. The upstream reference clients
 nominate 3 Mbaud, but on Linux that is a non-standard divisor and `open()` can
 block, so this crate uses 115200.
+
+## Analog measurement
+
+Every IO pin has its own analog input, so one round trip yields eight
+simultaneous voltage readings:
+
+```rust
+let mv = bp.io().adc_mv()?;          // all eight, millivolts
+let v  = bp.io().volts(0)?;          // one pin, volts
+```
+
+```sh
+cargo run --example voltmeter            # continuous 8-channel display
+cargo run --example voltmeter -- --once
+```
+
+Accuracy, measured against the programmable supply on a Bus Pirate 6 by driving
+a pin and comparing:
+
+| Supply | Pin driven high | Supply's own reading | Delta |
+| --- | --- | --- | --- |
+| 1500 mV | 1474 | 1477 | -3 |
+| 3300 mV | 3312 | 3306 | +6 |
+| 5000 mV | 4964 | 4969 | -5 |
+
+So within about **6 mV** across the range. A pin driven low reads a floor of
+roughly **25 mV** rather than zero, and a floating pin sits around 60-75 mV, so
+treat small readings with care rather than as ground.
 
 ## Logging
 

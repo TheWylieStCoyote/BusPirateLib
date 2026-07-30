@@ -307,9 +307,26 @@ impl PyPins {
         call(py, &self.shared, move |d| d.io().read_pin(pin))
     }
 
-    /// Per-pin ADC readings, in millivolts.
+    /// Per-pin ADC readings, in millivolts — eight simultaneous voltages from
+    /// one round trip.
+    ///
+    /// Measured against the supply on a Bus Pirate 6, a driven pin reads within
+    /// ~6 mV of the supply's own measurement; a pin driven low reads a floor of
+    /// about 25 mV rather than zero.
     fn adc_mv(&self, py: Python<'_>) -> PyResult<Vec<u32>> {
         call(py, &self.shared, |d| d.io().adc_mv())
+    }
+
+    /// One pin's ADC reading, in millivolts.
+    ///
+    /// Costs the same round trip as `adc_mv()`, which returns all eight.
+    fn adc_mv_pin(&self, py: Python<'_>, pin: u8) -> PyResult<u32> {
+        call(py, &self.shared, move |d| d.io().adc_mv_pin(pin))
+    }
+
+    /// One pin's ADC reading, in volts.
+    fn volts(&self, py: Python<'_>, pin: u8) -> PyResult<f32> {
+        call(py, &self.shared, move |d| d.io().volts(pin))
     }
 
     /// Directions, levels and ADC readings in one round trip.

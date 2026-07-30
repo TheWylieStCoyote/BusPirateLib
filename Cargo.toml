@@ -11,7 +11,15 @@ serialport = "4.9"
 thiserror = "2"
 embedded-hal = "1.0"
 cobs = "0.5"
+pyo3 = { version = "0.29", optional = true }
+
+[features]
+# Python bindings, built by maturin. Off by default so the plain Rust build
+# and `cargo test` are unaffected.
+python = ["dep:pyo3", "pyo3/extension-module"]
 
 [lib]
 name = "buspiratelib"
 path = "src/lib.rs"
+# cdylib for the Python extension module, rlib so Rust consumers still work.
+crate-type = ["cdylib", "rlib"]

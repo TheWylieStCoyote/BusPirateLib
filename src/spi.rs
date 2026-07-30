@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use embedded_hal::spi::{ErrorType, Operation};
 
-use crate::bpio_generated::bpio::{DataRequestT, ModeConfigurationT};
+use crate::bpio_generated::bpio::ModeConfigurationT;
 use crate::device::BusPirate;
 use crate::error::{Error, Result};
 
@@ -70,8 +70,6 @@ impl Default for SpiConfig {
 /// An SPI bus with the Bus Pirate driving chip select.
 pub struct Spi<'a> {
     bp: &'a mut BusPirate,
-    max_write: u32,
-    max_read: u32,
 }
 
 impl<'a> Spi<'a> {
@@ -100,12 +98,7 @@ impl<'a> Spi<'a> {
             },
         )?;
 
-        let status = bp.status()?;
-        Ok(Self {
-            bp,
-            max_write: status.mode_max_write,
-            max_read: status.mode_max_read,
-        })
+        Ok(Self { bp })
     }
 
     /// Assert CS, write `write`, clock out `read_len` bytes, release CS.
@@ -140,33 +133,7 @@ impl<'a> Spi<'a> {
         start: bool,
         stop: bool,
     ) -> Result<Vec<u8>> {
-        if self.max_write > 0 && write.len() as u64 > self.max_write as u64 {
-            return Err(Error::Device(format!(
-                "write of {} bytes exceeds the mode limit of {}",
-                write.len(),
-                self.max_write
-            )));
-        }
-        if self.max_read > 0 && read_len as u64 > self.max_read as u64 {
-            return Err(Error::Device(format!(
-                "read of {read_len} bytes exceeds the mode limit of {}",
-                self.max_read
-            )));
-        }
-
-        let bytes_read = u16::try_from(read_len).map_err(|_| {
-            Error::Device(format!(
-                "read of {read_len} bytes exceeds the 65535-byte field width"
-            ))
-        })?;
-
-        self.bp.transfer(DataRequestT {
-            start_main: start,
-            data_write: (!write.is_empty()).then(|| write.to_vec()),
-            bytes_read,
-            stop_main: stop,
-            ..Default::default()
-        })
+        self.bp.spi_exchange(write, read_len, start, stop)
     }
 }
 

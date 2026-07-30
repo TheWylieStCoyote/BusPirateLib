@@ -41,6 +41,8 @@ mod bpio_generated;
 
 pub mod device;
 pub mod error;
+#[cfg(feature = "python")]
+mod python;
 pub mod i2c;
 pub mod logic;
 pub mod power;

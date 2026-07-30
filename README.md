@@ -65,6 +65,74 @@ write-then-read on both, transfer limits (512 B read/write, 640 B packet),
 programmable supply (3299 mV set → 3312 mV measured), pull-ups, I2C ACK/NAK
 detection, pin direction/value, and the 8-channel ADC.
 
+## Python bindings
+
+Python bindings are built with [PyO3](https://pyo3.rs) and
+[maturin](https://www.maturin.rs), behind the optional `python` cargo feature.
+They wrap this same Rust driver, so there is one protocol implementation rather
+than two.
+
+### Building
+
+```sh
+python3 -m venv .venv
+./.venv/bin/pip install maturin pytest
+./.venv/bin/maturin develop        # builds the extension, installs it editable
+```
+
+### Usage
+
+```python
+from buspirate import BusPirate
+
+with BusPirate("/dev/ttyACM2") as bp:
+    print(bp.status())
+
+    bp.power.enable(3300, 300)     # 3.3 V, 300 mA limit
+    bp.power.pullups = True
+
+    with bp.i2c(speed=400_000) as i2c:
+        for addr in i2c.scan():
+            print(f"device at 0x{addr:02x}")
+
+    with bp.spi(speed=1_000_000, mode=0) as spi:
+        jedec = spi.write_read(b"\x9f", 3)
+
+    bp.power.disable()
+```
+
+Bus modes are context managers. The hardware allows one active mode at a time,
+and in Rust that is enforced by the borrow checker; in Python the same rule is
+enforced at runtime, so entering a second mode while one is open raises:
+
+```python
+with bp.i2c():
+    with bp.spi():   # BusPirateError: cannot enter SPI: the device is
+        ...          # already in I2C mode; exit that `with` block first
+```
+
+Reads return `bytes`. Errors map onto Python builtins where the meaning lines
+up — `TimeoutError`, `OSError`, `NotImplementedError`, `ValueError` — with
+`BusPirateError` (and its `DeviceError` / `ModeUnavailableError` subclasses)
+only for device-specific faults. Type stubs and `py.typed` ship with the
+package, so editors and mypy see the full API.
+
+### Examples and tests
+
+```sh
+./.venv/bin/python python/examples/status.py      # dump device status
+./.venv/bin/python python/examples/selftest.py    # both bus modes, no power applied
+./.venv/bin/python python/examples/i2c_scan.py    # power the bus and scan
+./.venv/bin/python python/examples/power_sweep.py # sweep the supply
+
+./.venv/bin/python -m pytest                      # hardware tests auto-skip if absent
+```
+
+Set `BUSPIRATE_PORT` to override the port the tests use. Tests marked
+`hardware` are skipped automatically unless a device actually answers a BPIO2
+status request — being merely present as a device node is not enough, since a
+Bus Pirate in the wrong binmode enumerates fine but never replies.
+
 ## Modules
 
 | Module      | Covers |

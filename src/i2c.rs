@@ -6,7 +6,7 @@
 
 use embedded_hal::i2c::{ErrorType, Operation, SevenBitAddress};
 
-use crate::bpio_generated::bpio::{DataRequestT, ModeConfigurationT};
+use crate::bpio_generated::bpio::ModeConfigurationT;
 use crate::device::BusPirate;
 use crate::error::{Error, Result};
 
@@ -31,8 +31,6 @@ impl Default for I2cConfig {
 /// An I2C bus. Borrows the [`BusPirate`] so no other mode can be active at once.
 pub struct I2c<'a> {
     bp: &'a mut BusPirate,
-    max_write: u32,
-    max_read: u32,
 }
 
 impl<'a> I2c<'a> {
@@ -58,13 +56,7 @@ impl<'a> I2c<'a> {
             },
         )?;
 
-        // Transfer limits are mode-dependent, so re-read them after switching.
-        let status = bp.status()?;
-        Ok(Self {
-            bp,
-            max_write: status.mode_max_write,
-            max_read: status.mode_max_read,
-        })
+        Ok(Self { bp })
     }
 
     /// START, address+W, `data`, STOP.
@@ -111,15 +103,7 @@ impl<'a> I2c<'a> {
     /// # Ok::<(), buspiratelib::Error>(())
     /// ```
     pub fn scan(&mut self) -> Result<Vec<SevenBitAddress>> {
-        let mut found = Vec::new();
-        for address in 0x08..=0x77u8 {
-            // A zero-length write is the conventional presence probe: the
-            // target NAKs the address byte if nothing is listening.
-            if self.exchange(address, &[], 0, true).is_ok() {
-                found.push(address);
-            }
-        }
-        Ok(found)
+        self.bp.i2c_scan()
     }
 
     /// One BPIO2 `DataRequest`. `write` excludes the address byte.
@@ -130,38 +114,7 @@ impl<'a> I2c<'a> {
         read_len: usize,
         stop: bool,
     ) -> Result<Vec<u8>> {
-        // +1 for the address byte the firmware expects to lead the buffer.
-        if self.max_write > 0 && write.len() as u64 + 1 > self.max_write as u64 {
-            return Err(Error::Device(format!(
-                "write of {} bytes exceeds the mode limit of {}",
-                write.len() + 1,
-                self.max_write
-            )));
-        }
-        if self.max_read > 0 && read_len as u64 > self.max_read as u64 {
-            return Err(Error::Device(format!(
-                "read of {read_len} bytes exceeds the mode limit of {}",
-                self.max_read
-            )));
-        }
-
-        let mut data_write = Vec::with_capacity(write.len() + 1);
-        data_write.push(address << 1);
-        data_write.extend_from_slice(write);
-
-        let bytes_read = u16::try_from(read_len).map_err(|_| {
-            Error::Device(format!(
-                "read of {read_len} bytes exceeds the 65535-byte field width"
-            ))
-        })?;
-
-        self.bp.transfer(DataRequestT {
-            start_main: true,
-            data_write: Some(data_write),
-            bytes_read,
-            stop_main: stop,
-            ..Default::default()
-        })
+        self.bp.i2c_exchange(address, write, read_len, stop)
     }
 }
 

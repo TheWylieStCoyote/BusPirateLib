@@ -11,6 +11,7 @@ use crate::onewire::OneWire;
 use crate::power::{Power, PsuStatus};
 use crate::spi::{Spi, SpiConfig};
 use crate::transport::Transport;
+use crate::uart::{Uart, UartConfig};
 
 /// BPIO protocol version this crate speaks.
 pub const BPIO_VERSION_MAJOR: u8 = 2;
@@ -69,8 +70,15 @@ impl BusPirate {
     }
 
     pub fn open_with_timeout(path: &str, timeout: Duration) -> Result<Self> {
+        let mut transport = Transport::open(path, timeout)?;
+        // A previous process may have died mid-exchange, leaving a reply or a
+        // partial frame in the kernel buffer. Nothing queued before we opened
+        // belongs to us, so start from a known-empty stream rather than
+        // decoding someone else's leftovers.
+        transport.flush_input()?;
+
         Ok(Self {
-            transport: Transport::open(path, timeout)?,
+            transport,
             max_write: 0,
             max_read: 0,
             async_data: Vec::new(),
@@ -248,6 +256,24 @@ impl BusPirate {
         OneWire::new(self)
     }
 
+    /// One UART transaction: transmit `write`, then receive `read_len` bytes.
+    ///
+    /// UART has no framing conditions, so neither start nor stop is set.
+    pub fn uart_exchange(&mut self, write: &[u8], read_len: usize) -> Result<Vec<u8>> {
+        self.check_limits(write.len(), read_len)?;
+
+        self.transfer(DataRequestT {
+            data_write: (!write.is_empty()).then(|| write.to_vec()),
+            bytes_read: to_u16(read_len)?,
+            ..Default::default()
+        })
+    }
+
+    /// Enter UART mode and return a handle.
+    pub fn uart(&mut self, config: UartConfig) -> Result<Uart<'_>> {
+        Uart::new(self, config)
+    }
+
     /// One SPI transaction: `write` then a read of `read_len` bytes, with
     /// `start`/`stop` driving chip select.
     ///
@@ -375,7 +401,7 @@ impl BusPirate {
             // An empty query list means "everything".
             ..Default::default()
         }));
-        match self.exchange(contents)? {
+        match self.exchange(contents, ResponseKind::Status)? {
             ResponsePacketContentsT::StatusResponse(s) => {
                 check(s.error.as_deref())?;
                 Ok(s)
@@ -387,9 +413,10 @@ impl BusPirate {
     }
 
     pub(crate) fn configure(&mut self, request: ConfigurationRequestT) -> Result<()> {
-        match self.exchange(RequestPacketContentsT::ConfigurationRequest(Box::new(
-            request,
-        )))? {
+        match self.exchange(
+            RequestPacketContentsT::ConfigurationRequest(Box::new(request)),
+            ResponseKind::Configuration,
+        )? {
             ResponsePacketContentsT::ConfigurationResponse(r) => check(r.error.as_deref()),
             _ => Err(Error::UnexpectedResponse {
                 expected: "ConfigurationResponse",
@@ -398,7 +425,10 @@ impl BusPirate {
     }
 
     pub(crate) fn transfer(&mut self, request: DataRequestT) -> Result<Vec<u8>> {
-        match self.exchange(RequestPacketContentsT::DataRequest(Box::new(request)))? {
+        match self.exchange(
+            RequestPacketContentsT::DataRequest(Box::new(request)),
+            ResponseKind::Data,
+        )? {
             ResponsePacketContentsT::DataResponse(r) => {
                 check(r.error.as_deref())?;
                 Ok(r.data_read.unwrap_or_default())
@@ -424,7 +454,11 @@ impl BusPirate {
         !self.async_data.is_empty()
     }
 
-    fn exchange(&mut self, contents: RequestPacketContentsT) -> Result<ResponsePacketContentsT> {
+    fn exchange(
+        &mut self,
+        contents: RequestPacketContentsT,
+        expected: ResponseKind,
+    ) -> Result<ResponsePacketContentsT> {
         let packet = RequestPacketT {
             version_major: BPIO_VERSION_MAJOR,
             minimum_version_minor: BPIO_VERSION_MINOR,
@@ -436,13 +470,29 @@ impl BusPirate {
         fbb.finish(root, None);
         self.transport.send(fbb.finished_data())?;
 
-        // The device may interleave unsolicited frames with the reply. Taking
-        // the first frame as "the answer" would consume an async frame and
-        // leave every later exchange reading the previous request's response —
-        // a desync that silently corrupts everything downstream. So skip async
-        // frames, stashing them, until a genuine reply arrives.
+        // Two kinds of frame can turn up before the reply, and consuming either
+        // as "the answer" desyncs the stream permanently — every later exchange
+        // would read the previous request's response.
+        //
+        //   1. Unsolicited data (`is_async`), e.g. UART receive. Stashed.
+        //   2. A late answer to an earlier request that timed out. Its type
+        //      will not match what we just asked for, so it is discarded.
+        //
+        // Case 2 is not hypothetical: a UART read that times out on a quiet
+        // line is answered afterwards, and without this the next call fails
+        // with UnexpectedResponse.
         loop {
-            let response = self.transport.recv()?;
+            let response = match self.transport.recv() {
+                Ok(r) => r,
+                Err(e) => {
+                    // This request may still be answered after we give up, so
+                    // drop anything already buffered. The type check above
+                    // handles a reply that arrives after this point.
+                    let _ = self.transport.flush_input();
+                    return Err(e);
+                }
+            };
+
             let parsed = root_as_response_packet(&response)?.unpack();
             check(parsed.error.as_deref())?;
 
@@ -453,8 +503,36 @@ impl BusPirate {
                     .push(r.data_read.clone().unwrap_or_default());
                 continue;
             }
+
+            if !expected.matches(&parsed.contents) {
+                continue;
+            }
             return Ok(parsed.contents);
         }
+    }
+}
+
+/// Which response variant a request expects, so stale replies left over from a
+/// timed-out request can be recognised and discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseKind {
+    Status,
+    Configuration,
+    Data,
+}
+
+impl ResponseKind {
+    fn matches(self, contents: &ResponsePacketContentsT) -> bool {
+        matches!(
+            (self, contents),
+            (
+                ResponseKind::Status,
+                ResponsePacketContentsT::StatusResponse(_)
+            ) | (
+                ResponseKind::Configuration,
+                ResponsePacketContentsT::ConfigurationResponse(_)
+            ) | (ResponseKind::Data, ResponsePacketContentsT::DataResponse(_))
+        )
     }
 }
 

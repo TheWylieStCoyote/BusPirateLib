@@ -53,6 +53,7 @@ pub mod power;
 mod python;
 pub mod spi;
 pub mod transport;
+pub mod uart;
 
 pub use device::{BusPirate, Status};
 pub use error::{Error, Result};

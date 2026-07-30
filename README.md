@@ -167,6 +167,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | `i2c`       | I2C master + `embedded_hal::i2c::I2c` |
 | `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
+| `uart`      | UART, with unsolicited-receive handling |
 | `onewire`   | 1-Wire master, ROM commands, Dallas/Maxim CRC-8 |
 | `logic`     | Pin direction/level access, per-pin ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
@@ -188,10 +189,12 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
   A 1-Wire reset also does not report the presence pulse, so `reset()` succeeds
   on an empty bus; `read_rom()` is the reliable presence check since it
   validates the ROM CRC.
-- **Only 4 of 12 advertised modes can be entered** on firmware implementing
-  BPIO 2.0: `HiZ`, `1WIRE`, `I2C`, `SPI`. The rest are listed in
-  `modes_available` but reject `enter_mode` with "Invalid mode name". The
-  upstream client requires BPIO 2.2, so a firmware update likely lifts this.
+- **Not every advertised mode can be entered.** Which ones work depends on the
+  firmware, and `modes_available` over-reports. On `d821f13` (May 2026):
+  `HiZ`, `1WIRE`, `UART`, `I2C`, `SPI` and `LED` are enterable, while
+  `HDUART`, `2WIRE`, `3WIRE`, `DIO`, `INFRARED` and `JTAG` reject
+  `enter_mode` with "Invalid mode name". An older `985173b` build allowed only
+  four. Re-check after a firmware update rather than trusting this list.
 - **`hardware_selftest` is a firmware stub and is not exposed.** The schema has
   the flag and the device accepts it, but the firmware never runs a test — the
   call is commented out and the result hardcoded, so it always reports success

@@ -56,6 +56,50 @@ impl BitOrder {
     }
 }
 
+/// A Bus Pirate binmode port found by [`BusPirate::find_all`].
+///
+/// # These cannot reliably tell two devices apart
+///
+/// Nothing available over USB or BPIO2 uniquely identifies a Bus Pirate:
+///
+/// - **`usb_serial` is a constant.** The device reports a fixed string
+///   (`"6buspirate"` on a Bus Pirate 6), not a per-unit serial, so two of them
+///   look identical. Contrast a typical peripheral, which reports something
+///   like `"4ADED2F9E3B159B5"`.
+/// - **BPIO2 carries no serial at all.** `StatusResponse` has hardware,
+///   firmware and build fields, but no unit identifier.
+/// - **`port` is not stable.** `/dev/ttyACM*` numbering changes across replugs
+///   and reboots, and this hardware re-enumerates readily.
+///
+/// The device *does* have a unique serial, but it is only reachable through the
+/// `i` command on the **terminal** interface, not through BPIO2.
+///
+/// So with several attached, treat identity as *which USB socket it is plugged
+/// into* — stable as long as the cabling is — and not as a property of the
+/// device itself. Probe [`BusPirate::status`] after opening if you need to
+/// confirm hardware or firmware revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Serial port path of the binmode interface, e.g. `/dev/ttyACM2`.
+    pub port: String,
+    /// USB descriptor serial. Constant across units — see the type docs.
+    pub usb_serial: Option<String>,
+    /// USB product string, e.g. `"Bus Pirate 6"`.
+    pub product: Option<String>,
+}
+
+impl DeviceInfo {
+    /// Open this device.
+    pub fn open(&self) -> Result<BusPirate> {
+        BusPirate::open(&self.port)
+    }
+
+    /// Open this device and confirm it answers BPIO2.
+    pub fn open_checked(&self) -> Result<BusPirate> {
+        BusPirate::open_checked(&self.port)
+    }
+}
+
 /// An open connection to a Bus Pirate's BPIO2 binmode port.
 pub struct BusPirate {
     transport: Transport,
@@ -106,47 +150,72 @@ impl BusPirate {
         }
     }
 
-    /// Find the Bus Pirate's binmode port automatically.
+    /// Every Bus Pirate binmode port currently attached.
     ///
-    /// Matches the Dangerous Prototypes USB vendor/product IDs and picks the
+    /// Matches the Dangerous Prototypes USB vendor/product IDs and keeps the
     /// *second* CDC interface, which is the binmode port; interface 0 is the
-    /// human-facing terminal. Returns an error naming the candidates when the
-    /// choice is ambiguous rather than guessing.
-    pub fn find() -> Result<String> {
-        let ports = serialport::available_ports()?;
-        let mut binmode = Vec::new();
-        let mut any_bus_pirate = false;
+    /// human-facing terminal.
+    ///
+    /// See [`DeviceInfo`] before relying on this to tell two devices apart —
+    /// the short version is that you cannot.
+    pub fn find_all() -> Result<Vec<DeviceInfo>> {
+        let mut found = Vec::new();
 
-        for port in ports {
+        for port in serialport::available_ports()? {
             if let serialport::SerialPortType::UsbPort(usb) = &port.port_type
                 && usb.vid == USB_VID
                 && usb.pid == USB_PID
             {
-                any_bus_pirate = true;
-                // Interface 0 is the terminal, 2 is binmode. Older serialport
-                // builds without the interface feature report None, in which
-                // case every Bus Pirate port is a candidate.
-                match usb.interface {
-                    Some(BINMODE_INTERFACE) => binmode.push(port.port_name),
-                    None => binmode.push(port.port_name),
-                    Some(_) => {}
+                // Older serialport builds without the interface feature report
+                // None, in which case every Bus Pirate port is a candidate.
+                let is_binmode = matches!(usb.interface, Some(BINMODE_INTERFACE) | None);
+                if is_binmode {
+                    found.push(DeviceInfo {
+                        port: port.port_name.clone(),
+                        usb_serial: usb.serial_number.clone(),
+                        product: usb.product.clone(),
+                    });
                 }
             }
         }
 
-        match binmode.len() {
-            1 => Ok(binmode.remove(0)),
-            0 if any_bus_pirate => Err(Error::Device(
-                "found a Bus Pirate but no binmode interface; \
-                 is it enumerating both CDC ports?"
-                    .to_string(),
-            )),
-            0 => Err(Error::Device(
-                "no Bus Pirate found on any serial port".to_string(),
-            )),
+        found.sort_by(|a, b| a.port.cmp(&b.port));
+        Ok(found)
+    }
+
+    /// Find *the* Bus Pirate binmode port, when there is exactly one.
+    ///
+    /// Errors rather than guessing when several are attached; use
+    /// [`BusPirate::find_all`] then pick one deliberately.
+    pub fn find() -> Result<String> {
+        let mut found = Self::find_all()?;
+
+        match found.len() {
+            1 => Ok(found.remove(0).port),
+            0 => {
+                // Distinguish "no Bus Pirate" from "a Bus Pirate whose binmode
+                // interface did not enumerate", which are different problems.
+                let any = serialport::available_ports()?.iter().any(|p| {
+                    matches!(&p.port_type,
+                        serialport::SerialPortType::UsbPort(u)
+                            if u.vid == USB_VID && u.pid == USB_PID)
+                });
+                Err(Error::Device(if any {
+                    "found a Bus Pirate but no binmode interface; \
+                     is it enumerating both CDC ports?"
+                        .to_string()
+                } else {
+                    "no Bus Pirate found on any serial port".to_string()
+                }))
+            }
             _ => Err(Error::Device(format!(
-                "several candidate ports ({}); pass one explicitly to open()",
-                binmode.join(", ")
+                "{} Bus Pirates attached ({}); use find_all() and pick one",
+                found.len(),
+                found
+                    .iter()
+                    .map(|d| d.port.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         }
     }

@@ -5,6 +5,21 @@ from typing import Sequence
 
 __version__: str
 
+def find() -> str:
+    """The single attached Bus Pirate's binmode port.
+
+    Raises when none or several are attached; use `find_all()` to choose.
+    """
+
+def find_all() -> list[dict[str, str | None]]:
+    """Every attached Bus Pirate binmode port.
+
+    Each entry has `port`, `usb_serial` and `product`. These cannot reliably
+    tell two devices apart: the USB serial is a constant rather than per-unit,
+    and BPIO2 carries no serial at all. With several attached, identity is
+    effectively "which USB socket", not "which device".
+    """
+
 class BusPirateError(Exception):
     """Base class for Bus Pirate specific failures."""
 

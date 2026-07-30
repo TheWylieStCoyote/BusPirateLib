@@ -79,3 +79,25 @@ def test_context_manager_protocol_exists():
     ):
         assert hasattr(cls, "__enter__"), f"{cls.__name__} is not a context manager"
         assert hasattr(cls, "__exit__"), f"{cls.__name__} is not a context manager"
+
+
+def test_discovery_functions_are_exported():
+    # These work with no hardware: an empty list and a clear error.
+    assert callable(buspirate.find)
+    assert callable(buspirate.find_all)
+
+    devices = buspirate.find_all()
+    assert isinstance(devices, list)
+    for d in devices:
+        assert set(d) == {"port", "usb_serial", "product"}
+        assert d["port"], "a discovered device must have a port"
+
+
+def test_find_matches_find_all():
+    devices = buspirate.find_all()
+    if len(devices) == 1:
+        assert buspirate.find() == devices[0]["port"]
+    else:
+        # Zero or several: find() must refuse rather than guess.
+        with pytest.raises(buspirate.BusPirateError):
+            buspirate.find()

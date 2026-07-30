@@ -66,6 +66,25 @@ client are 2.2 and the client rejects this device outright. `is_async` is a 2.2
 feature, so the unsolicited-receive path may be entirely inert here — see
 Verification gaps.
 
+**Bus Pirates cannot be told apart programmatically.** This constrains any
+multi-device work, so it is worth stating plainly. Nothing available over USB or
+BPIO2 uniquely identifies a unit:
+
+| Source | Value | Usable as an identity? |
+| --- | --- | --- |
+| USB descriptor serial | `"6buspirate"` | No — a constant, not per-unit. A typical peripheral reports something like `"4ADED2F9E3B159B5"` |
+| BPIO2 `StatusResponse` | — | No — it has hardware, firmware and build fields but no unit identifier |
+| `/dev/ttyACM*` | varies | No — renumbers across replugs, and this hardware re-enumerates readily |
+| Terminal `i` command | `S/N: 3215215440179862` | Yes, but only on the **terminal** interface, not over BPIO2 |
+
+So with several attached, identity is effectively *which USB socket a device is
+plugged into* — stable only as long as the cabling is. `find_all()` returns
+what is available and its documentation says this outright rather than implying
+the fields distinguish devices.
+
+Reading the real serial would mean opening the terminal interface as well as the
+binmode one, which needs the terminal-driving machinery that is still deferred.
+
 **This device's own health.** It has twice dropped off USB mid-session, still
 reports `Configuration file: Not Detected`, and reverts to the first-boot wizard
 and the SUMP binmode on power loss. A `format` from the terminal is the
@@ -109,8 +128,12 @@ Every further commit to `master` widens the gap.
 - **The on-board FAT16 disk.** Exposed over USB mass storage; `Status` reports
   its size and usage but nothing uses it. The device runs script and macro files
   from it, so this is the route to driving the terminal side programmatically.
-- **Multiple devices.** The API assumes one; `find()` errors on ambiguity rather
-  than returning a list. This is where async would actually pay off.
+- **Multiple devices.** `find_all()` now returns a list, and `BusPirate` is
+  `Send` with one port each, so several devices across threads already work.
+  What remains is untestable here with a single unit: reading the real serial
+  from the terminal interface so devices are distinguishable at all, and
+  driving many devices from one thread, which is the use case where the async
+  branch would finally pay off.
 - **`embedded-hal-bus`**, to share one bus between several drivers.
 - **A codec fuzz target.** The parse path handles untrusted device input and has
   already produced `RangeOutOfBounds` from a corrupt frame.

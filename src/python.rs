@@ -1010,8 +1010,40 @@ impl PyBusPirate {
     }
 }
 
+/// Every Bus Pirate binmode port currently attached, as a list of dicts with
+/// `port`, `usb_serial` and `product` keys.
+///
+/// These cannot reliably tell two devices apart: the USB serial is a constant
+/// rather than per-unit, and BPIO2 carries no serial at all. With several
+/// attached, identity is effectively "which USB socket", not "which device".
+#[pyfunction]
+fn find_all(py: Python<'_>) -> PyResult<Vec<std::collections::HashMap<String, Option<String>>>> {
+    let devices = py.detach(crate::BusPirate::find_all).map_err(to_py)?;
+
+    Ok(devices
+        .into_iter()
+        .map(|d| {
+            let mut map = std::collections::HashMap::new();
+            map.insert("port".to_string(), Some(d.port));
+            map.insert("usb_serial".to_string(), d.usb_serial);
+            map.insert("product".to_string(), d.product);
+            map
+        })
+        .collect())
+}
+
+/// The single attached Bus Pirate's binmode port.
+///
+/// Raises when none or several are attached; use `find_all()` to choose.
+#[pyfunction]
+fn find(py: Python<'_>) -> PyResult<String> {
+    py.detach(crate::BusPirate::find).map_err(to_py)
+}
+
 #[pymodule]
 fn _buspirate(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(find, m)?)?;
+    m.add_function(wrap_pyfunction!(find_all, m)?)?;
     m.add_class::<PyBusPirate>()?;
     m.add_class::<PyPower>()?;
     m.add_class::<PyPins>()?;

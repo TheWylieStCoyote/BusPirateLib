@@ -33,6 +33,8 @@ from ._buspirate import (
     Status,
     Uart,
     __version__,
+    find,
+    find_all,
 )
 
 __all__ = [
@@ -51,4 +53,6 @@ __all__ = [
     "Status",
     "Uart",
     "__version__",
+    "find",
+    "find_all",
 ]

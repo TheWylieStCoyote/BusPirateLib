@@ -653,7 +653,10 @@ fn _buspirate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPinState>()?;
     m.add("BusPirateError", m.py().get_type::<BusPirateError>())?;
     m.add("DeviceError", m.py().get_type::<DeviceError>())?;
-    m.add("ModeUnavailableError", m.py().get_type::<ModeUnavailableError>())?;
+    m.add(
+        "ModeUnavailableError",
+        m.py().get_type::<ModeUnavailableError>(),
+    )?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

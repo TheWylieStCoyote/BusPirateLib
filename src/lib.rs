@@ -28,6 +28,10 @@
 //! # Ok::<(), buspiratelib::Error>(())
 //! ```
 
+// Enables #[doc(cfg(...))] badges on feature-gated items in the docs.rs build.
+// Inert everywhere else, since `docsrs` is only set there.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 #[allow(
     clippy::all,
     unused_imports,
@@ -41,12 +45,12 @@ mod bpio_generated;
 
 pub mod device;
 pub mod error;
-#[cfg(feature = "python")]
-mod python;
 pub mod i2c;
 pub mod logic;
 pub mod onewire;
 pub mod power;
+#[cfg(feature = "python")]
+mod python;
 pub mod spi;
 pub mod transport;
 

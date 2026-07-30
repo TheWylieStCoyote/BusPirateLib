@@ -228,6 +228,22 @@ which blocks forever on a Linux `cdc_acm` tty whose peer isn't reading.
 nominate 3 Mbaud, but on Linux that is a non-standard divisor and `open()` can
 block, so this crate uses 115200.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs two jobs on Ubuntu, both with
+`RUSTFLAGS: -D warnings`:
+
+- **Rust** — `cargo fmt --check`, build, `clippy --all-targets --all-features`,
+  `cargo test` with and without the `python` feature, and `cargo doc`.
+- **Python bindings** — builds via `pip install .` and runs pytest.
+
+The hardware-marked Python tests skip themselves when no Bus Pirate answers a
+BPIO2 status request, so the suite passes on a runner with nothing attached
+while still covering the module surface, typing and error mapping.
+
+Note `serialport` links against `libudev`, so the workflow installs
+`libudev-dev` before building.
+
 ## Regenerating the protocol bindings
 
 `src/bpio_generated.rs` is checked in so downstream users don't need `flatc`.

@@ -47,7 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let s = bp.status()?;
     println!("  mode now: {:?}", s.mode_current);
-    println!("  limits: max_write={} max_read={}\n", s.mode_max_write, s.mode_max_read);
+    println!(
+        "  limits: max_write={} max_read={}\n",
+        s.mode_max_write, s.mode_max_read
+    );
 
     // --- SPI -----------------------------------------------------------
     println!("entering SPI @ 1 MHz, mode 0...");
@@ -63,11 +66,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let s = bp.status()?;
     println!("  mode now: {:?}", s.mode_current);
-    println!("  limits: max_write={} max_read={}\n", s.mode_max_write, s.mode_max_read);
+    println!(
+        "  limits: max_write={} max_read={}\n",
+        s.mode_max_write, s.mode_max_read
+    );
 
     // --- pins ----------------------------------------------------------
     let pins = bp.io().snapshot()?;
-    println!("pins: dir={:#010b} val={:#010b}", pins.direction, pins.value);
+    println!(
+        "pins: dir={:#010b} val={:#010b}",
+        pins.direction, pins.value
+    );
     println!("adc_mv: {:?}", pins.adc_mv);
 
     // Leave the device idle.

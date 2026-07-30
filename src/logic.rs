@@ -120,7 +120,10 @@ impl<'a> Pin<'a> {
                 PIN_COUNT - 1
             )));
         }
-        Ok(Self { bp, bit: 1 << index })
+        Ok(Self {
+            bp,
+            bit: 1 << index,
+        })
     }
 
     /// Make the pin an input (high-impedance).

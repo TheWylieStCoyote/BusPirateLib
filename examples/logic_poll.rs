@@ -41,7 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let per_sample = start.elapsed() / CALIBRATION_SAMPLES;
     let rate = 1.0 / per_sample.as_secs_f64();
-    println!("poll rate:      {rate:.0} Hz ({:.2} ms per sample)", per_sample.as_secs_f64() * 1000.0);
+    println!(
+        "poll rate:      {rate:.0} Hz ({:.2} ms per sample)",
+        per_sample.as_secs_f64() * 1000.0
+    );
     println!(
         "usable signals: below ~{:.0} Hz (Nyquist), and only reliably well below that",
         rate / 2.0

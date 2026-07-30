@@ -23,3 +23,17 @@ name = "buspiratelib"
 path = "src/lib.rs"
 # cdylib for the Python extension module, rlib so Rust consumers still work.
 crate-type = ["cdylib", "rlib"]
+
+[package.metadata.docs.rs]
+# Deliberately NOT all-features: `python` turns on pyo3/extension-module, which
+# exists to build a Python extension and is not what a Rust API doc build wants.
+# List Rust-facing optional features here as they land (e.g. "async").
+features = []
+# Lets items be annotated with #[cfg_attr(docsrs, doc(cfg(...)))] so
+# feature-gated APIs are visibly marked in the rendered docs.
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+# `docsrs` is set only by the docs.rs build; declare it so the unexpected_cfgs
+# lint stays quiet, which matters because CI builds with -D warnings.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }

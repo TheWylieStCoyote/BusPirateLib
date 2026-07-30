@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail on warnings in CI without needing #![deny(warnings)] in the source,
+  # which would make local development needlessly hostile.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # serialport links against libudev on Linux.
+      - name: Install libudev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Build (default features)
+        run: cargo build --all-targets
+
+      - name: Clippy (all targets and features)
+        run: cargo clippy --all-targets --all-features
+
+      - name: Test (default features)
+        run: cargo test
+
+      # The python feature enables pyo3/extension-module. It links fine on
+      # Linux, so it is worth covering here rather than only via maturin.
+      - name: Test (python feature)
+        run: cargo test --features python
+
+      - name: Docs
+        run: cargo doc --no-deps
+
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libudev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: pip install pytest
+
+      # `pip install .` drives the maturin build backend from pyproject.toml.
+      # `maturin develop` is the local workflow but needs an *active* virtualenv,
+      # which a CI runner does not have.
+      - name: Build and install the extension
+        run: pip install .
+
+      # The hardware-marked tests skip themselves when no Bus Pirate answers a
+      # BPIO2 status request, which is always the case on a CI runner. The
+      # offline tests still cover the module surface, typing and error mapping.
+      - name: Test
+        run: pytest -v

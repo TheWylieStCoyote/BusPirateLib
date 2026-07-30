@@ -52,10 +52,32 @@ what the hardware enforces: one active bus mode at a time.
 ### Examples
 
 ```sh
-cargo run --example status   -- /dev/ttyACM2   # dump device status
-cargo run --example selftest -- /dev/ttyACM2   # exercise both bus modes (no power applied)
-cargo run --example i2c_scan -- /dev/ttyACM2   # power the bus and scan for devices
+cargo run --example status     -- /dev/ttyACM2   # dump device status
+cargo run --example selftest   -- /dev/ttyACM2   # exercise both bus modes (no power applied)
+cargo run --example i2c_scan   -- /dev/ttyACM2   # power the bus and scan for devices
+cargo run --example logic_poll -- /dev/ttyACM2 3 # watch pin levels for 3 seconds
 ```
+
+### Watching pins over BPIO2
+
+BPIO2 has no logic analyzer: its schema contains no capture buffer, trigger or
+sample memory. The only pin observation available is the `io_value` byte and
+the `adc_mv` array in a status response, each costing one round trip. That caps
+sampling at roughly **200 Hz**, so it is host-paced polling rather than capture.
+
+`examples/logic_poll.rs` measures the achievable rate on your machine, watches
+the pins, and estimates a frequency per channel — and warns when the edge rate
+approaches the sample rate, because past that point the reading is aliased
+rather than merely imprecise. Measured on a Bus Pirate 6:
+
+| Signal on IO0 | Reported | Verdict |
+| --- | --- | --- |
+| 20 Hz | **20.0 Hz** | accurate |
+| 10 kHz | 52.2 Hz | aliased — warning fires |
+
+Use it for buttons, relays, slow blinks and rails settling. For bus traffic or
+anything above ~100 Hz you need real capture, which means leaving BPIO2 for the
+SUMP binmode.
 
 ## Verified hardware
 

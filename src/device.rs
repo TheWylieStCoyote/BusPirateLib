@@ -7,6 +7,7 @@ use crate::bpio_generated::bpio::*;
 use crate::error::{Error, Result};
 use crate::i2c::{I2c, I2cConfig};
 use crate::logic::{Io, Pin};
+use crate::onewire::OneWire;
 use crate::power::{Power, PsuStatus};
 use crate::spi::{Spi, SpiConfig};
 use crate::transport::Transport;
@@ -193,6 +194,32 @@ impl BusPirate {
             }
         }
         Ok(found)
+    }
+
+    /// One 1-Wire transaction: an optional reset pulse, then `write`, then a
+    /// read of `read_len` bytes.
+    ///
+    /// 1-Wire has no stop condition, and BPIO2 maps the reset pulse onto
+    /// `start_main`.
+    pub fn onewire_exchange(
+        &mut self,
+        reset: bool,
+        write: &[u8],
+        read_len: usize,
+    ) -> Result<Vec<u8>> {
+        self.check_limits(write.len(), read_len)?;
+
+        self.transfer(DataRequestT {
+            start_main: reset,
+            data_write: (!write.is_empty()).then(|| write.to_vec()),
+            bytes_read: to_u16(read_len)?,
+            ..Default::default()
+        })
+    }
+
+    /// Enter 1-Wire mode and return a bus handle.
+    pub fn onewire(&mut self) -> Result<OneWire<'_>> {
+        OneWire::new(self)
     }
 
     /// One SPI transaction: `write` then a read of `read_len` bytes, with

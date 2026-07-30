@@ -45,6 +45,7 @@ pub mod error;
 mod python;
 pub mod i2c;
 pub mod logic;
+pub mod onewire;
 pub mod power;
 pub mod spi;
 pub mod transport;

@@ -167,6 +167,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | `i2c`       | I2C master + `embedded_hal::i2c::I2c` |
 | `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
+| `onewire`   | 1-Wire master, ROM commands, Dallas/Maxim CRC-8 |
 | `logic`     | Pin direction/level access, per-pin ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
 | `raw`       | Generated FlatBuffers types, for anything unwrapped |
@@ -180,6 +181,17 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 - **`logic` is not a logic analyzer.** It does polled pin and ADC access.
   Timed capture lives behind the SUMP binmode, a different protocol on the same
   port — using it means leaving BPIO2, so it would be a separate client.
+- **1-Wire ROM search is unavailable.** The search algorithm needs bit-level
+  access — read a bit, read its complement, write a direction bit — but BPIO2's
+  `DataRequest` is byte-oriented with no way to express a partial byte. Use
+  `read_rom()` (single device) or `match_rom()` (address already known).
+  A 1-Wire reset also does not report the presence pulse, so `reset()` succeeds
+  on an empty bus; `read_rom()` is the reliable presence check since it
+  validates the ROM CRC.
+- **Only 4 of 12 advertised modes can be entered** on firmware implementing
+  BPIO 2.0: `HiZ`, `1WIRE`, `I2C`, `SPI`. The rest are listed in
+  `modes_available` but reject `enter_mode` with "Invalid mode name". The
+  upstream client requires BPIO 2.2, so a firmware update likely lifts this.
 - **Binmode cannot be selected programmatically** (see Device setup).
 
 ## Troubleshooting

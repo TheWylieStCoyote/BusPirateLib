@@ -163,7 +163,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 
 | Module      | Covers |
 | ----------- | ------ |
-| `device`    | Connection, status queries, mode entry, reset |
+| `device`    | Connection and port discovery, status queries, mode entry, bit order, reset |
 | `i2c`       | I2C master + `embedded_hal::i2c::I2c` |
 | `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
@@ -192,6 +192,11 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
   BPIO 2.0: `HiZ`, `1WIRE`, `I2C`, `SPI`. The rest are listed in
   `modes_available` but reject `enter_mode` with "Invalid mode name". The
   upstream client requires BPIO 2.2, so a firmware update likely lifts this.
+- **`hardware_selftest` is a firmware stub and is not exposed.** The schema has
+  the flag and the device accepts it, but the firmware never runs a test — the
+  call is commented out and the result hardcoded, so it always reports success
+  in a bare 1.4 ms round trip. Exposing it would mean shipping a self-test that
+  always passes without testing anything. Use `~` on the terminal.
 - **Binmode cannot be selected programmatically** (see Device setup).
 
 ## Troubleshooting

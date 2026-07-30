@@ -24,6 +24,32 @@ pub const USB_PID: u16 = 0x7331;
 /// The CDC interface carrying binmode; interface 0 is the terminal.
 const BINMODE_INTERFACE: u8 = 2;
 
+/// Bit order for modes that can shift either way — SPI, 2-wire and 3-wire.
+///
+/// The wire protocol carries this as two independent booleans
+/// (`mode_bitorder_msb` / `mode_bitorder_lsb`), which can express the
+/// contradictory "both" and meaningless "neither". Modelling it as an enum
+/// makes those unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BitOrder {
+    /// Most significant bit first — the usual default.
+    #[default]
+    MsbFirst,
+    /// Least significant bit first.
+    LsbFirst,
+}
+
+impl BitOrder {
+    /// The protocol's `(mode_bitorder_msb, mode_bitorder_lsb)` pair. Exactly
+    /// one is always set.
+    fn as_flags(self) -> (bool, bool) {
+        match self {
+            BitOrder::MsbFirst => (true, false),
+            BitOrder::LsbFirst => (false, true),
+        }
+    }
+}
+
 /// An open connection to a Bus Pirate's BPIO2 binmode port.
 pub struct BusPirate {
     transport: Transport,
@@ -122,7 +148,7 @@ impl BusPirate {
         self.max_read
     }
 
-    /// Raise the response timeout — worth doing before long reads or a self-test.
+    /// Raise the response timeout — worth doing before an unusually long read.
     pub fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.transport.set_timeout(timeout)
     }
@@ -300,6 +326,40 @@ impl BusPirate {
         })
     }
 
+    /// Set the bit order used by the active mode.
+    ///
+    /// Only meaningful for modes that can shift either way (SPI, 2-wire,
+    /// 3-wire); the others ignore it.
+    pub fn set_bit_order(&mut self, order: BitOrder) -> Result<()> {
+        let (msb, lsb) = order.as_flags();
+        self.configure(ConfigurationRequestT {
+            mode_bitorder_msb: msb,
+            mode_bitorder_lsb: lsb,
+            ..Default::default()
+        })
+    }
+
+    /// Read back the active mode's bit order.
+    pub fn bit_order(&mut self) -> Result<BitOrder> {
+        Ok(if self.status()?.mode_bitorder_msb {
+            BitOrder::MsbFirst
+        } else {
+            BitOrder::LsbFirst
+        })
+    }
+
+    // The schema's `hardware_selftest` flag is deliberately not exposed. The
+    // firmware accepts it but never runs a test:
+    //
+    //     uint8_t selftest_result = false; //cmd_mcu_selftest();
+    //
+    // The call is commented out and the result hardcoded, so the error branch
+    // is unreachable and the request always reports success. Measured at 1.4 ms
+    // on a Bus Pirate 6 — a bare round trip, not a hardware test. Exposing it
+    // would hand callers a self-test that always passes without testing
+    // anything, which is worse than not having one. Use `~` on the terminal
+    // until the firmware implements it; then this becomes a few lines.
+
     /// Print a string on the device's terminal display.
     pub fn print(&mut self, text: &str) -> Result<()> {
         self.configure(ConfigurationRequestT {
@@ -474,5 +534,28 @@ impl Status {
             disk_used_mb: r.disk_used_mb,
             led_count: r.led_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire protocol carries bit order as two independent booleans, which
+    /// can express "both" and "neither". The enum exists to make those
+    /// unrepresentable, so check the mapping actually holds that invariant.
+    #[test]
+    fn bit_order_always_sets_exactly_one_flag() {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+            let (msb, lsb) = order.as_flags();
+            assert!(msb ^ lsb, "{order:?} must set exactly one of msb/lsb");
+        }
+        assert_eq!(BitOrder::MsbFirst.as_flags(), (true, false));
+        assert_eq!(BitOrder::LsbFirst.as_flags(), (false, true));
+    }
+
+    #[test]
+    fn msb_first_is_the_default() {
+        assert_eq!(BitOrder::default(), BitOrder::MsbFirst);
     }
 }

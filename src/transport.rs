@@ -54,6 +54,12 @@ impl Transport {
         Ok(())
     }
 
+    /// The current response timeout, so callers can raise it temporarily and
+    /// put it back.
+    pub fn timeout(&self) -> Duration {
+        self.port.timeout()
+    }
+
     pub(crate) fn send(&mut self, payload: &[u8]) -> Result<()> {
         let mut frame = cobs::encode_vec(payload);
         frame.push(FRAME_DELIMITER);

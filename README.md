@@ -65,6 +65,60 @@ write-then-read on both, transfer limits (512 B read/write, 640 B packet),
 programmable supply (3299 mV set → 3312 mV measured), pull-ups, I2C ACK/NAK
 detection, pin direction/value, and the 8-channel ADC.
 
+## Logic analyzer (SUMP)
+
+Real timed capture lives in the `sump` module — 8 channels, 131072 samples, up
+to sysclk/2 (75 MHz on a Bus Pirate 6).
+
+**SUMP is a different binmode and replaces BPIO2 on the same port.** Nothing
+else in this crate responds while SUMP is selected, and vice versa. There are
+only two CDC interfaces, so you cannot drive I2C through `BusPirate` and capture
+it with SUMP at the same time. Switch modes from the terminal:
+
+```text
+m 1              # HiZ first, so no bus mode is holding the pins
+binmode          # choose "SUMP logic analyzer"
+```
+
+```rust
+use std::time::Duration;
+use buspiratelib::sump::{CaptureConfig, Sump};
+
+let mut sump = Sump::open("/dev/ttyACM2", Duration::from_secs(2))?;
+sump.reset()?;
+println!("{:?}", sump.id()?);          // "1ALS"
+println!("{:#?}", sump.metadata()?);   // name, max rate, sample RAM, probes
+
+let capture = sump.capture(CaptureConfig {
+    sample_rate_hz: 1_000_000,
+    sample_count: 4096,
+    post_trigger: 4096,
+    trigger: None,
+})?;
+println!("{} edges on ch0", capture.transitions(0).len());
+```
+
+```sh
+cargo run --example logic_capture -- /dev/ttyACM2 1000000 4096
+```
+
+### Two traps the published docs don't mention
+
+- **The sample-rate divider uses a nominal 100 MHz clock**, not the rate the
+  device advertises: `rate = 100_000_000 / (divider + 1)`. Computing it against
+  the published 62.5 MHz gives rates silently off by 1.6x.
+- **`flags = 0` returns no data.** The firmware forces the sample width to 0 —
+  its "invalid config" state — unless channel groups 2 and 3 are *explicitly*
+  disabled. An 8-bit capture must send `0x38`. This crate handles it; a
+  from-scratch client will hang without it.
+
+Also note `QUERY_INPUT` (0x06) and `QUERY_STATE` (0x07) are accepted but return
+nothing in the Bus Pirate firmware, so they aren't exposed here.
+
+Verified on a Bus Pirate 6 against a 10 kHz square wave on IO0: captures at
+500 kHz, 1 MHz and 4 MHz returned 163, 82 and 21 transitions against 163.84,
+81.92 and 20.48 expected.
+
 ## Python bindings
 
 Python bindings are built with [PyO3](https://pyo3.rs) and
@@ -151,9 +205,10 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
   read *count*, so the device always writes then reads. `Operation::Transfer`
   and `TransferInPlace` return `Error::FullDuplexUnsupported`. Write-then-read
   covers flash, EEPROM, display and register-based parts.
-- **`logic` is not a logic analyzer.** It does polled pin and ADC access.
-  Timed capture lives behind the SUMP binmode, a different protocol on the same
-  port — using it means leaving BPIO2, so it would be a separate client.
+- **`logic` is not a logic analyzer.** It does polled pin and ADC access over
+  BPIO2, and each read is a full round trip (~5 ms), so it tops out around
+  200 samples/sec. For timed capture use the `sump` module — a separate client
+  for a separate binmode, which cannot be active at the same time as BPIO2.
 - **Binmode cannot be selected programmatically** (see Device setup).
 
 ## Troubleshooting

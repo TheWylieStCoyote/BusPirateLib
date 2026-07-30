@@ -47,6 +47,7 @@ pub mod i2c;
 pub mod logic;
 pub mod power;
 pub mod spi;
+pub mod sump;
 pub mod transport;
 
 pub use device::{BusPirate, Status};

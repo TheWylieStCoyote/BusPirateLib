@@ -168,6 +168,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
 | `uart`      | UART, with unsolicited-receive handling |
+| `led`       | WS2812 / APA102 / on-board addressable LEDs |
 | `onewire`   | 1-Wire master, ROM commands, Dallas/Maxim CRC-8 |
 | `logic`     | Pin direction/level access, per-pin ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
@@ -195,6 +196,15 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
   `HDUART`, `2WIRE`, `3WIRE`, `DIO`, `INFRARED` and `JTAG` reject
   `enter_mode` with "Invalid mode name". An older `985173b` build allowed only
   four. Re-check after a firmware update rather than trusting this list.
+- **LED writes are reported as failures by the firmware.** `bpio_led_transaction`
+  returns its byte count where the caller expects an error code, so every write
+  of one byte or more reports "Protocol request failed" *because* it succeeded,
+  while a zero-byte write reports OK. The pixels are written regardless —
+  confirmed visually. `led_exchange` swallows that one message for non-empty
+  writes; the handler has no real failure path, so nothing is being hidden.
+- **`LedType::Onboard` is a single RGB LED**, not the 18-LED chain. The
+  `led_count` in a status response belongs to `power().leds()`, which is a
+  different path; sizing an LED-mode write from it lights only the first pixel.
 - **`hardware_selftest` is a firmware stub and is not exposed.** The schema has
   the flag and the device accepts it, but the firmware never runs a test — the
   call is commented out and the result hardcoded, so it always reports success

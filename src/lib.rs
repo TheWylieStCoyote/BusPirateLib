@@ -46,6 +46,7 @@ mod bpio_generated;
 pub mod device;
 pub mod error;
 pub mod i2c;
+pub mod led;
 pub mod logic;
 pub mod onewire;
 pub mod power;

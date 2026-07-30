@@ -6,6 +6,7 @@ use std::time::Duration;
 use crate::bpio_generated::bpio::*;
 use crate::error::{Error, Result};
 use crate::i2c::{I2c, I2cConfig};
+use crate::led::{Led, LedType};
 use crate::logic::{Io, Pin};
 use crate::onewire::OneWire;
 use crate::power::{Power, PsuStatus};
@@ -24,6 +25,10 @@ pub const USB_VID: u16 = 0x1209;
 pub const USB_PID: u16 = 0x7331;
 /// The CDC interface carrying binmode; interface 0 is the terminal.
 const BINMODE_INTERFACE: u8 = 2;
+
+/// The error the firmware wrongly reports for a *successful* LED write.
+/// See [`BusPirate::led_exchange`].
+const LED_MISREPORTED_WRITE: &str = "Protocol request failed";
 
 /// Bit order for modes that can shift either way — SPI, 2-wire and 3-wire.
 ///
@@ -272,6 +277,55 @@ impl BusPirate {
     /// Enter UART mode and return a handle.
     pub fn uart(&mut self, config: UartConfig) -> Result<Uart<'_>> {
         Uart::new(self, config)
+    }
+
+    /// One LED transaction: `data` framed by `start` and `stop`.
+    ///
+    /// For WS2812 and the on-board LED the framing is the reset pulse; for
+    /// APA102 it is the start and end frames.
+    ///
+    /// # A firmware bug is worked around here
+    ///
+    /// `bpio_led_transaction` ends with `return bytes_written`, but its caller
+    /// treats any non-zero return as a failure:
+    ///
+    /// ```text
+    /// else if(bpio_handler(&request, data_write, data_read)){
+    ///     ... error = "Protocol request failed";
+    /// ```
+    ///
+    /// So every LED write of one byte or more is reported as failed *because*
+    /// it succeeded, while a zero-byte write returns 0 and is reported as OK.
+    /// The pixels are written before that return, so the hardware does update —
+    /// confirmed visually on a Bus Pirate 6, where the on-board LED changed
+    /// colour on a write that reported failure.
+    ///
+    /// The handler has no failure path at all — it cannot return anything but a
+    /// byte count — so in LED mode this exact message never signals a real
+    /// error, and swallowing it hides nothing. If the firmware is fixed to
+    /// return 0, successful writes stop producing it and this becomes dead
+    /// code rather than a mask.
+    pub fn led_exchange(&mut self, data: &[u8], start: bool, stop: bool) -> Result<()> {
+        self.check_limits(data.len(), 0)?;
+
+        let result = self.transfer(DataRequestT {
+            start_main: start,
+            data_write: (!data.is_empty()).then(|| data.to_vec()),
+            stop_main: stop,
+            ..Default::default()
+        });
+
+        match result {
+            // Only for a write that actually carried data: a zero-byte
+            // transaction reports honestly and is left alone.
+            Err(Error::Device(msg)) if !data.is_empty() && msg == LED_MISREPORTED_WRITE => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Enter LED mode and return a chain handle.
+    pub fn led(&mut self, led_type: LedType) -> Result<Led<'_>> {
+        Led::new(self, led_type)
     }
 
     /// One SPI transaction: `write` then a read of `read_len` bytes, with

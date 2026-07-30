@@ -107,3 +107,67 @@ def test_oversized_transfer_is_rejected(bp):
         limit = bp.status().mode_max_read
         with pytest.raises(buspirate.DeviceError, match="exceeds the mode limit"):
             i2c.read(0x50, limit + 1)
+
+
+def test_uart_mode_entry_and_write(bp):
+    with bp.uart(baud=115_200) as uart:
+        assert bp.status().mode_current == "UART"
+        uart.write(b"hello")
+        # Nothing is jumpered to RX, so nothing should be queued.
+        assert uart.read_async() == []
+        assert uart.has_async_data() is False
+
+
+def test_uart_read_on_a_quiet_line_times_out_without_desyncing(bp):
+    # A late reply to the abandoned read must not be taken as the answer to
+    # the *next* request. This regressed once and was silent.
+    with bp.uart() as uart:
+        with pytest.raises(TimeoutError):
+            uart.read(4)
+    assert bp.status().mode_current is not None
+
+
+def test_onewire_mode_entry(bp):
+    with bp.onewire() as ow:
+        assert bp.status().mode_current == "1WIRE"
+        ow.reset()
+        ow.skip_rom()
+        assert len(ow.transfer(b"\xcc\xbe", 4)) == 4
+
+
+def test_onewire_read_rom_rejects_an_empty_bus(bp):
+    # All-zero and all-ones both have a self-consistent CRC, so they must be
+    # rejected explicitly rather than returned as plausible ROM codes.
+    with bp.onewire() as ow:
+        with pytest.raises(buspirate.DeviceError, match="CRC"):
+            ow.read_rom()
+
+
+def test_onewire_match_rom_validates_length(bp):
+    with bp.onewire() as ow:
+        with pytest.raises(ValueError, match="8 bytes"):
+            ow.match_rom(b"\x01\x02")
+
+
+def test_led_mode_entry_and_write(bp):
+    # LED writes are reported as failures by the firmware; the binding swallows
+    # that, so these must come back clean.
+    with bp.led("onboard") as led:
+        assert bp.status().mode_current == "LED"
+        assert led.led_type == "onboard"
+        led.fill(1, (255, 0, 0))
+        led.set([(0, 255, 0)])
+        led.clear(1)
+
+
+def test_led_rejects_an_unknown_type(bp):
+    with pytest.raises(ValueError, match="ws2812"):
+        bp.led("definitely-not-a-led")
+
+
+def test_mode_guard_covers_the_newer_modes(bp):
+    with bp.uart():
+        for other in (lambda: bp.led("onboard"), bp.onewire, bp.i2c):
+            with pytest.raises(buspirate.BusPirateError, match="already in"):
+                with other():
+                    pass

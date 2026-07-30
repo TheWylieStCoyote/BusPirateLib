@@ -20,8 +20,11 @@ use pyo3::types::PyBytes;
 use crate::device::Status;
 use crate::error::Error;
 use crate::i2c::I2cConfig;
+use crate::led::{self, LedType};
+use crate::onewire;
 use crate::power::PsuStatus;
 use crate::spi::{SpiConfig, SpiMode};
+use crate::uart::{Parity, UartConfig};
 
 pyo3::create_exception!(
     _buspirate,
@@ -358,6 +361,297 @@ fn check_entered(entered: bool, name: &str) -> PyResult<()> {
 /// An I2C bus. Use as a context manager: `with bp.i2c() as i2c:`.
 ///
 /// Addresses are 7-bit.
+/// A UART. Use as a context manager: `with bp.uart() as uart:`.
+///
+/// TX is IO4 and RX is IO5; with flow control, CTS is IO6 and RTS IO7.
+#[pyclass(name = "Uart")]
+pub struct PyUart {
+    shared: SharedRef,
+    config: UartConfig,
+    entered: bool,
+}
+
+#[pymethods]
+impl PyUart {
+    fn __enter__(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        claim_mode(&slf.shared, "UART")?;
+        let config = slf.config;
+        let shared = slf.shared.clone();
+        if let Err(e) = call(py, &shared, move |d| {
+            d.uart(config)?;
+            Ok(())
+        }) {
+            release_mode(&shared);
+            return Err(e);
+        }
+        slf.entered = true;
+        Ok(slf.into())
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, PyAny>) -> bool {
+        self.entered = false;
+        release_mode(&self.shared);
+        false
+    }
+
+    /// Transmit `data`.
+    fn write(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
+        check_entered(self.entered, "Uart")?;
+        call(py, &self.shared, move |d| {
+            d.uart_exchange(&data, 0)?;
+            Ok(())
+        })
+    }
+
+    /// Receive exactly `length` bytes.
+    ///
+    /// Waits until that many arrive, so a quiet line raises TimeoutError.
+    /// Use `read_async()` for whatever has already turned up.
+    fn read<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
+        check_entered(self.entered, "Uart")?;
+        let data = call(py, &self.shared, move |d| d.uart_exchange(&[], length))?;
+        Ok(PyBytes::new(py, &data))
+    }
+
+    /// Transmit `data`, then receive exactly `length` bytes.
+    fn write_read<'py>(
+        &self,
+        py: Python<'py>,
+        data: Vec<u8>,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        check_entered(self.entered, "Uart")?;
+        let out = call(py, &self.shared, move |d| d.uart_exchange(&data, length))?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    /// Take unsolicited received data that has arrived so far, oldest first,
+    /// without waiting. Returns a list of bytes objects.
+    fn read_async<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        check_entered(self.entered, "Uart")?;
+        let frames = call(py, &self.shared, |d| Ok(d.take_async_data()))?;
+        Ok(frames.iter().map(|f| PyBytes::new(py, f)).collect())
+    }
+
+    /// True if unsolicited received data is waiting.
+    fn has_async_data(&self, py: Python<'_>) -> PyResult<bool> {
+        check_entered(self.entered, "Uart")?;
+        call(py, &self.shared, |d| Ok(d.has_async_data()))
+    }
+}
+
+/// A 1-Wire bus. Use as a context manager: `with bp.onewire() as ow:`.
+///
+/// The data line is IO0.
+#[pyclass(name = "OneWire")]
+pub struct PyOneWire {
+    shared: SharedRef,
+    entered: bool,
+}
+
+#[pymethods]
+impl PyOneWire {
+    fn __enter__(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        claim_mode(&slf.shared, "1WIRE")?;
+        let shared = slf.shared.clone();
+        if let Err(e) = call(py, &shared, move |d| {
+            d.onewire()?;
+            Ok(())
+        }) {
+            release_mode(&shared);
+            return Err(e);
+        }
+        slf.entered = true;
+        Ok(slf.into())
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, PyAny>) -> bool {
+        self.entered = false;
+        release_mode(&self.shared);
+        false
+    }
+
+    /// Issue a reset pulse.
+    ///
+    /// This does *not* detect whether anything is on the bus: the firmware
+    /// succeeds even with nothing attached. Use `read_rom()` to detect a
+    /// device, since it validates the ROM CRC.
+    fn reset(&self, py: Python<'_>) -> PyResult<()> {
+        check_entered(self.entered, "OneWire")?;
+        call(py, &self.shared, |d| {
+            d.onewire_exchange(true, &[], 0)?;
+            Ok(())
+        })
+    }
+
+    /// Write bytes without a preceding reset.
+    fn write(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
+        check_entered(self.entered, "OneWire")?;
+        call(py, &self.shared, move |d| {
+            d.onewire_exchange(false, &data, 0)?;
+            Ok(())
+        })
+    }
+
+    /// Read bytes without a preceding reset.
+    fn read<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
+        check_entered(self.entered, "OneWire")?;
+        let data = call(py, &self.shared, move |d| {
+            d.onewire_exchange(false, &[], length)
+        })?;
+        Ok(PyBytes::new(py, &data))
+    }
+
+    /// Reset, write `data`, then read `length` bytes — one whole transaction.
+    fn transfer<'py>(
+        &self,
+        py: Python<'py>,
+        data: Vec<u8>,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        check_entered(self.entered, "OneWire")?;
+        let out = call(py, &self.shared, move |d| {
+            d.onewire_exchange(true, &data, length)
+        })?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    /// Reset then SKIP ROM, addressing every device at once.
+    fn skip_rom(&self, py: Python<'_>) -> PyResult<()> {
+        check_entered(self.entered, "OneWire")?;
+        call(py, &self.shared, |d| {
+            d.onewire_exchange(true, &[onewire::rom_command::SKIP], 0)?;
+            Ok(())
+        })
+    }
+
+    /// Reset then READ ROM, returning the 64-bit ROM code.
+    ///
+    /// Only valid with exactly one device on the bus. The CRC is checked, so
+    /// an empty bus raises rather than returning a plausible-looking code.
+    fn read_rom<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        check_entered(self.entered, "OneWire")?;
+        let rom = call(py, &self.shared, |d| {
+            let rom = d.onewire_exchange(true, &[onewire::rom_command::READ], 8)?;
+            let array: [u8; 8] = rom.as_slice().try_into().map_err(|_| Error::ShortRead {
+                got: rom.len(),
+                expected: 8,
+            })?;
+            if !onewire::rom_is_valid(&array) {
+                return Err(Error::Device(format!(
+                    "ROM code {array:02x?} failed its CRC; \
+                     either nothing answered or several devices answered at once"
+                )));
+            }
+            Ok(rom)
+        })?;
+        Ok(PyBytes::new(py, &rom))
+    }
+
+    /// Reset then MATCH ROM, addressing one device by its 8-byte code.
+    fn match_rom(&self, py: Python<'_>, rom: Vec<u8>) -> PyResult<()> {
+        check_entered(self.entered, "OneWire")?;
+        if rom.len() != 8 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a ROM code is 8 bytes, got {}",
+                rom.len()
+            )));
+        }
+        call(py, &self.shared, move |d| {
+            let mut frame = vec![onewire::rom_command::MATCH];
+            frame.extend_from_slice(&rom);
+            d.onewire_exchange(true, &frame, 0)?;
+            Ok(())
+        })
+    }
+}
+
+/// An LED chain. Use as a context manager: `with bp.led() as led:`.
+///
+/// Data is on IO0, plus IO1 as a clock for APA102. `"onboard"` drives the
+/// Bus Pirate's own single RGB LED and needs nothing attached.
+#[pyclass(name = "Led")]
+pub struct PyLed {
+    shared: SharedRef,
+    led_type: LedType,
+    entered: bool,
+}
+
+#[pymethods]
+impl PyLed {
+    fn __enter__(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        claim_mode(&slf.shared, "LED")?;
+        let led_type = slf.led_type;
+        let shared = slf.shared.clone();
+        if let Err(e) = call(py, &shared, move |d| {
+            d.led(led_type)?;
+            Ok(())
+        }) {
+            release_mode(&shared);
+            return Err(e);
+        }
+        slf.entered = true;
+        Ok(slf.into())
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, PyAny>) -> bool {
+        self.entered = false;
+        release_mode(&self.shared);
+        false
+    }
+
+    /// The chain type this handle was configured for.
+    #[getter]
+    fn get_led_type(&self) -> &'static str {
+        match self.led_type {
+            LedType::Ws2812 => "ws2812",
+            LedType::Apa102 => "apa102",
+            LedType::Onboard => "onboard",
+        }
+    }
+
+    /// Set the chain from a sequence of `(r, g, b)` tuples, first nearest the
+    /// Bus Pirate. Byte order is handled per LED type.
+    #[pyo3(signature = (colors, brightness = 31))]
+    fn set(&self, py: Python<'_>, colors: Vec<(u8, u8, u8)>, brightness: u8) -> PyResult<()> {
+        check_entered(self.entered, "Led")?;
+        let led_type = self.led_type;
+        call(py, &self.shared, move |d| {
+            let mut data = Vec::with_capacity(colors.len() * led_type.bytes_per_led());
+            for (r, g, b) in colors {
+                data.extend_from_slice(&led_type.encode(led::Rgb::new(r, g, b), brightness));
+            }
+            d.led_exchange(&data, true, true)
+        })
+    }
+
+    /// Set `count` LEDs to one `(r, g, b)` colour.
+    #[pyo3(signature = (count, color, brightness = 31))]
+    fn fill(
+        &self,
+        py: Python<'_>,
+        count: usize,
+        color: (u8, u8, u8),
+        brightness: u8,
+    ) -> PyResult<()> {
+        self.set(py, vec![color; count], brightness)
+    }
+
+    /// Turn `count` LEDs off.
+    fn clear(&self, py: Python<'_>, count: usize) -> PyResult<()> {
+        self.fill(py, count, (0, 0, 0), 0)
+    }
+
+    /// Write already-encoded pixel bytes, with framing applied.
+    fn write(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
+        check_entered(self.entered, "Led")?;
+        call(py, &self.shared, move |d| d.led_exchange(&data, true, true))
+    }
+}
+
 #[pyclass(name = "I2c")]
 pub struct PyI2c {
     shared: SharedRef,
@@ -620,6 +914,64 @@ impl PyBusPirate {
         })
     }
 
+    /// A UART handle. Use it as a context manager:
+    /// `with bp.uart(baud=115200) as uart:`
+    #[pyo3(signature = (baud = 115_200, data_bits = 8, parity = false, stop_bits = 1,
+                        flow_control = false, signal_inversion = false))]
+    fn uart(
+        &self,
+        baud: u32,
+        data_bits: u8,
+        parity: bool,
+        stop_bits: u8,
+        flow_control: bool,
+        signal_inversion: bool,
+    ) -> PyUart {
+        PyUart {
+            shared: self.shared.clone(),
+            config: UartConfig {
+                baud,
+                data_bits,
+                // The protocol carries only none/even, so a bool is faithful.
+                parity: if parity { Parity::Even } else { Parity::None },
+                stop_bits,
+                flow_control,
+                signal_inversion,
+            },
+            entered: false,
+        }
+    }
+
+    /// A 1-Wire handle. Use it as a context manager:
+    /// `with bp.onewire() as ow:`
+    fn onewire(&self) -> PyOneWire {
+        PyOneWire {
+            shared: self.shared.clone(),
+            entered: false,
+        }
+    }
+
+    /// An LED handle. `led_type` is `"ws2812"`, `"apa102"` or `"onboard"`.
+    /// Use it as a context manager: `with bp.led("onboard") as led:`
+    #[pyo3(signature = (led_type = "ws2812"))]
+    fn led(&self, led_type: &str) -> PyResult<PyLed> {
+        let led_type = match led_type.to_ascii_lowercase().as_str() {
+            "ws2812" => LedType::Ws2812,
+            "apa102" => LedType::Apa102,
+            "onboard" => LedType::Onboard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "led_type must be 'ws2812', 'apa102' or 'onboard', got {other:?}"
+                )));
+            }
+        };
+        Ok(PyLed {
+            shared: self.shared.clone(),
+            led_type,
+            entered: false,
+        })
+    }
+
     /// Enter a mode by name, e.g. `"HiZ"`, with default settings.
     fn enter_mode(&self, py: Python<'_>, mode: String) -> PyResult<()> {
         call(py, &self.shared, move |d| {
@@ -648,6 +1000,9 @@ fn _buspirate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPins>()?;
     m.add_class::<PyI2c>()?;
     m.add_class::<PySpi>()?;
+    m.add_class::<PyUart>()?;
+    m.add_class::<PyOneWire>()?;
+    m.add_class::<PyLed>()?;
     m.add_class::<PyStatus>()?;
     m.add_class::<PyPsuStatus>()?;
     m.add_class::<PyPinState>()?;

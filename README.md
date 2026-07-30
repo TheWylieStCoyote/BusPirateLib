@@ -124,6 +124,16 @@ with BusPirate("/dev/ttyACM2") as bp:
     with bp.spi(speed=1_000_000, mode=0) as spi:
         jedec = spi.write_read(b"\x9f", 3)
 
+    with bp.uart(baud=115_200) as uart:
+        uart.write(b"hello\r\n")
+        pending = uart.read_async()      # whatever has arrived, without waiting
+
+    with bp.onewire() as ow:
+        rom = ow.read_rom()              # single device; CRC is checked
+
+    with bp.led("onboard") as led:       # or "ws2812" / "apa102"
+        led.fill(1, (255, 0, 255))
+
     bp.power.disable()
 ```
 

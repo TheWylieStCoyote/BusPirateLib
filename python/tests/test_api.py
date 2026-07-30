@@ -50,9 +50,32 @@ def test_docstrings_survive_the_binding():
     assert buspirate.BusPirate.__doc__
     assert buspirate.I2c.scan.__doc__
     assert buspirate.Power.enable.__doc__
+    assert buspirate.Uart.read_async.__doc__
+    assert buspirate.OneWire.read_rom.__doc__
+    assert buspirate.Led.set.__doc__
+
+
+def test_every_rust_mode_is_reachable_from_python():
+    # The bindings lagged the Rust API by three modes once already; this is
+    # what would have caught it.
+    for mode in ("i2c", "spi", "uart", "onewire", "led"):
+        assert hasattr(buspirate.BusPirate, mode), f"BusPirate.{mode}() missing"
+
+
+def test_stubs_cover_the_newer_modes():
+    text = (pathlib.Path(buspirate.__file__).parent / "__init__.pyi").read_text()
+    for cls in ("class Uart:", "class OneWire:", "class Led:"):
+        assert cls in text, f"{cls} missing from the type stubs"
 
 
 def test_context_manager_protocol_exists():
-    for cls in (buspirate.BusPirate, buspirate.I2c, buspirate.Spi):
+    for cls in (
+        buspirate.BusPirate,
+        buspirate.I2c,
+        buspirate.Spi,
+        buspirate.Uart,
+        buspirate.OneWire,
+        buspirate.Led,
+    ):
         assert hasattr(cls, "__enter__"), f"{cls.__name__} is not a context manager"
         assert hasattr(cls, "__exit__"), f"{cls.__name__} is not a context manager"

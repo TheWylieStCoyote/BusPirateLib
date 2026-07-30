@@ -170,6 +170,96 @@ class Spi:
     def write_read(self, data: bytes, length: int) -> bytes:
         """Assert CS, write `data`, clock out `length` bytes, release CS."""
 
+class Uart:
+    """A UART. Use as a context manager: `with bp.uart() as uart:`.
+
+    TX is IO4 and RX is IO5; with flow control, CTS is IO6 and RTS is IO7.
+    """
+
+    def __enter__(self) -> Uart: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool: ...
+    def write(self, data: bytes) -> None:
+        """Transmit `data`."""
+
+    def read(self, length: int) -> bytes:
+        """Receive exactly `length` bytes; raises TimeoutError on a quiet line."""
+
+    def write_read(self, data: bytes, length: int) -> bytes:
+        """Transmit `data`, then receive exactly `length` bytes."""
+
+    def read_async(self) -> list[bytes]:
+        """Unsolicited received data so far, oldest first, without waiting."""
+
+    def has_async_data(self) -> bool: ...
+
+class OneWire:
+    """A 1-Wire bus on IO0. Use as `with bp.onewire() as ow:`.
+
+    ROM search is unavailable: it needs bit-level access, which BPIO2's
+    byte-oriented data model cannot express.
+    """
+
+    def __enter__(self) -> OneWire: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool: ...
+    def reset(self) -> None:
+        """Issue a reset pulse.
+
+        Does *not* detect a device: the firmware succeeds on a bare bus. Use
+        `read_rom()`, which validates the ROM CRC.
+        """
+
+    def write(self, data: bytes) -> None: ...
+    def read(self, length: int) -> bytes: ...
+    def transfer(self, data: bytes, length: int) -> bytes:
+        """Reset, write `data`, then read `length` bytes."""
+
+    def skip_rom(self) -> None: ...
+    def read_rom(self) -> bytes:
+        """The 64-bit ROM code. Single device only; the CRC is checked."""
+
+    def match_rom(self, rom: bytes) -> None:
+        """Address one device by its 8-byte ROM code."""
+
+class Led:
+    """An LED chain. Use as `with bp.led("onboard") as led:`.
+
+    Data on IO0, plus IO1 as a clock for APA102. `"onboard"` drives the Bus
+    Pirate's own single RGB LED and needs nothing attached - note that is one
+    LED, not the 18 reported by `Status.led_count`, which belongs to
+    `Power.leds`.
+    """
+
+    def __enter__(self) -> Led: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool: ...
+    @property
+    def led_type(self) -> str: ...
+    def set(
+        self, colors: Sequence[tuple[int, int, int]], brightness: int = 31
+    ) -> None:
+        """Set the chain from `(r, g, b)` tuples; byte order is handled per type."""
+
+    def fill(
+        self, count: int, color: tuple[int, int, int], brightness: int = 31
+    ) -> None: ...
+    def clear(self, count: int) -> None: ...
+    def write(self, data: bytes) -> None:
+        """Write already-encoded pixel bytes, with framing applied."""
+
 class BusPirate:
     """An open connection to a Bus Pirate's BPIO2 binmode port."""
 
@@ -201,6 +291,18 @@ class BusPirate:
         data_bits: int = 8,
         cs_idle_high: bool = True,
     ) -> Spi: ...
+    def uart(
+        self,
+        baud: int = 115_200,
+        data_bits: int = 8,
+        parity: bool = False,
+        stop_bits: int = 1,
+        flow_control: bool = False,
+        signal_inversion: bool = False,
+    ) -> Uart: ...
+    def onewire(self) -> OneWire: ...
+    def led(self, led_type: str = "ws2812") -> Led:
+        """`led_type` is "ws2812", "apa102" or "onboard"."""
     def enter_mode(self, mode: str) -> None:
         """Enter a mode by name, e.g. "HiZ", with default settings."""
 

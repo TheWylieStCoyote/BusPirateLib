@@ -4,8 +4,8 @@ Host-side Rust driver for the **Bus Pirate 5/6**, speaking the BPIO2 binary
 interface: FlatBuffers messages, COBS-framed, over the device's second USB CDC
 serial port.
 
-Implements `embedded-hal` 1.0 `I2c` and `SpiDevice`, so existing driver crates
-work against hardware on your bench.
+Implements `embedded-hal` 1.0 `I2c`, `SpiDevice`, `OutputPin`/`InputPin` and
+`DelayNs`, so existing driver crates work against hardware on your bench.
 
 ## Device setup
 
@@ -34,7 +34,11 @@ Interface `00` is the terminal, interface `02` is binmode.
 ```rust
 use buspiratelib::{BusPirate, i2c::I2cConfig};
 
-let mut bp = BusPirate::open("/dev/ttyACM2")?;
+// Or BusPirate::open("/dev/ttyACM2") to name the port yourself.
+// find() locates the binmode interface by USB VID/PID; open_checked()
+// confirms the device really is speaking BPIO2 rather than failing later
+// with a bare timeout.
+let mut bp = BusPirate::open_checked(&BusPirate::find()?)?;
 println!("{:#?}", bp.status()?);
 
 bp.power().enable(3300, 300)?;   // 3.3 V, 300 mA limit
@@ -163,7 +167,7 @@ Bus Pirate in the wrong binmode enumerates fine but never replies.
 | `i2c`       | I2C master + `embedded_hal::i2c::I2c` |
 | `spi`       | SPI master + `embedded_hal::spi::SpiDevice` |
 | `power`     | Programmable PSU, pull-ups, LEDs |
-| `logic`     | Pin direction/level access, per-pin ADC |
+| `logic`     | Pin direction/level access, per-pin ADC, `embedded_hal::digital` pins, `DelayNs` |
 | `transport` | COBS framing over serial |
 | `raw`       | Generated FlatBuffers types, for anything unwrapped |
 

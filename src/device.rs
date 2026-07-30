@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::bpio_generated::bpio::*;
 use crate::error::{Error, Result};
 use crate::i2c::{I2c, I2cConfig};
-use crate::logic::Io;
+use crate::logic::{Io, Pin};
 use crate::power::{Power, PsuStatus};
 use crate::spi::{Spi, SpiConfig};
 use crate::transport::Transport;
@@ -17,6 +17,12 @@ pub const BPIO_VERSION_MINOR: u16 = 0;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// Dangerous Prototypes USB vendor/product IDs, used by [`BusPirate::find`].
+pub const USB_VID: u16 = 0x1209;
+pub const USB_PID: u16 = 0x7331;
+/// The CDC interface carrying binmode; interface 0 is the terminal.
+const BINMODE_INTERFACE: u8 = 2;
+
 /// An open connection to a Bus Pirate's BPIO2 binmode port.
 pub struct BusPirate {
     transport: Transport,
@@ -24,6 +30,8 @@ pub struct BusPirate {
     /// Zero means "not yet known" and disables the check.
     max_write: u32,
     max_read: u32,
+    /// Unsolicited (`is_async`) frames set aside during an exchange.
+    async_data: Vec<Vec<u8>>,
 }
 
 impl BusPirate {
@@ -38,7 +46,69 @@ impl BusPirate {
             transport: Transport::open(path, timeout)?,
             max_write: 0,
             max_read: 0,
+            async_data: Vec::new(),
         })
+    }
+
+    /// Open the port *and* confirm the device is actually speaking BPIO2.
+    ///
+    /// [`BusPirate::open`] only opens the serial port, so a device sitting in
+    /// the wrong binmode surfaces later as a bare timeout on the first real
+    /// call. This performs a status query up front and reports what is wrong.
+    pub fn open_checked(path: &str) -> Result<Self> {
+        let mut bp = Self::open(path)?;
+        match bp.status() {
+            Ok(_) => Ok(bp),
+            Err(Error::Timeout) => Err(Error::NotBpio2 {
+                path: path.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Find the Bus Pirate's binmode port automatically.
+    ///
+    /// Matches the Dangerous Prototypes USB vendor/product IDs and picks the
+    /// *second* CDC interface, which is the binmode port; interface 0 is the
+    /// human-facing terminal. Returns an error naming the candidates when the
+    /// choice is ambiguous rather than guessing.
+    pub fn find() -> Result<String> {
+        let ports = serialport::available_ports()?;
+        let mut binmode = Vec::new();
+        let mut any_bus_pirate = false;
+
+        for port in ports {
+            if let serialport::SerialPortType::UsbPort(usb) = &port.port_type
+                && usb.vid == USB_VID
+                && usb.pid == USB_PID
+            {
+                any_bus_pirate = true;
+                // Interface 0 is the terminal, 2 is binmode. Older serialport
+                // builds without the interface feature report None, in which
+                // case every Bus Pirate port is a candidate.
+                match usb.interface {
+                    Some(BINMODE_INTERFACE) => binmode.push(port.port_name),
+                    None => binmode.push(port.port_name),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        match binmode.len() {
+            1 => Ok(binmode.remove(0)),
+            0 if any_bus_pirate => Err(Error::Device(
+                "found a Bus Pirate but no binmode interface; \
+                 is it enumerating both CDC ports?"
+                    .to_string(),
+            )),
+            0 => Err(Error::Device(
+                "no Bus Pirate found on any serial port".to_string(),
+            )),
+            _ => Err(Error::Device(format!(
+                "several candidate ports ({}); pass one explicitly to open()",
+                binmode.join(", ")
+            ))),
+        }
     }
 
     /// Largest write the active mode accepts, in bytes. Zero until a mode is entered.
@@ -150,16 +220,18 @@ impl BusPirate {
 
     fn check_limits(&self, write_len: usize, read_len: usize) -> Result<()> {
         if self.max_write > 0 && write_len as u64 > self.max_write as u64 {
-            return Err(Error::Device(format!(
-                "write of {write_len} bytes exceeds the mode limit of {}",
-                self.max_write
-            )));
+            return Err(Error::TransferTooLarge {
+                direction: "write",
+                got: write_len,
+                limit: self.max_write,
+            });
         }
         if self.max_read > 0 && read_len as u64 > self.max_read as u64 {
-            return Err(Error::Device(format!(
-                "read of {read_len} bytes exceeds the mode limit of {}",
-                self.max_read
-            )));
+            return Err(Error::TransferTooLarge {
+                direction: "read",
+                got: read_len,
+                limit: self.max_read,
+            });
         }
         Ok(())
     }
@@ -182,6 +254,15 @@ impl BusPirate {
     /// Direct pin direction/level access and ADC sampling.
     pub fn io(&mut self) -> Io<'_> {
         Io::new(self)
+    }
+
+    /// A single IO pin as an `embedded-hal` digital pin (`OutputPin` /
+    /// `InputPin`), so GPIO driver crates work against the Bus Pirate.
+    ///
+    /// `index` is 0-7. Borrows the device, so only one pin handle exists at a
+    /// time — each operation is a round trip anyway.
+    pub fn pin(&mut self, index: u8) -> Result<Pin<'_>> {
+        Pin::new(self, index)
     }
 
     /// Reset the Bus Pirate. The connection is dropped; reopen afterwards.
@@ -241,6 +322,21 @@ impl BusPirate {
         }
     }
 
+    /// Unsolicited frames received while waiting for a reply, oldest first.
+    ///
+    /// BPIO 2.2 added `is_async` on `DataResponse` to mark data the device
+    /// sends on its own (streaming UART receive, for example) rather than as
+    /// an answer to a request. Those are set aside here so they cannot be
+    /// mistaken for a reply; drain them with this.
+    pub fn take_async_data(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.async_data)
+    }
+
+    /// True if any unsolicited data is waiting.
+    pub fn has_async_data(&self) -> bool {
+        !self.async_data.is_empty()
+    }
+
     fn exchange(&mut self, contents: RequestPacketContentsT) -> Result<ResponsePacketContentsT> {
         let packet = RequestPacketT {
             version_major: BPIO_VERSION_MAJOR,
@@ -251,11 +347,27 @@ impl BusPirate {
         let mut fbb = flatbuffers::FlatBufferBuilder::new();
         let root = packet.pack(&mut fbb);
         fbb.finish(root, None);
+        self.transport.send(fbb.finished_data())?;
 
-        let response = self.transport.round_trip(fbb.finished_data())?;
-        let parsed = root_as_response_packet(&response)?.unpack();
-        check(parsed.error.as_deref())?;
-        Ok(parsed.contents)
+        // The device may interleave unsolicited frames with the reply. Taking
+        // the first frame as "the answer" would consume an async frame and
+        // leave every later exchange reading the previous request's response —
+        // a desync that silently corrupts everything downstream. So skip async
+        // frames, stashing them, until a genuine reply arrives.
+        loop {
+            let response = self.transport.recv()?;
+            let parsed = root_as_response_packet(&response)?.unpack();
+            check(parsed.error.as_deref())?;
+
+            if let ResponsePacketContentsT::DataResponse(r) = &parsed.contents
+                && r.is_async
+            {
+                self.async_data
+                    .push(r.data_read.clone().unwrap_or_default());
+                continue;
+            }
+            return Ok(parsed.contents);
+        }
     }
 }
 

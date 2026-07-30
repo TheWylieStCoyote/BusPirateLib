@@ -12,9 +12,14 @@
 //! be a separate client (and a separate connection) rather than an addition to
 //! this type.
 
+use embedded_hal::digital::{ErrorType, InputPin, OutputPin, StatefulOutputPin};
+
 use crate::bpio_generated::bpio::ConfigurationRequestT;
 use crate::device::BusPirate;
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+/// Number of IO pins.
+pub const PIN_COUNT: u8 = 8;
 
 /// A snapshot of every IO pin.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,5 +96,114 @@ impl<'a> Io<'a> {
             value: status.io_value,
             adc_mv: status.adc_mv,
         })
+    }
+}
+
+// --- embedded-hal digital ----------------------------------------------
+
+/// A single IO pin, implementing the `embedded-hal` digital traits so GPIO
+/// driver crates work against the Bus Pirate.
+///
+/// Every operation is a USB round trip (~5 ms), so this suits slow signalling
+/// — chip selects, resets, mode straps, bit-banged protocols with no timing
+/// requirements — and not anything rate-sensitive.
+pub struct Pin<'a> {
+    bp: &'a mut BusPirate,
+    bit: u8,
+}
+
+impl<'a> Pin<'a> {
+    pub(crate) fn new(bp: &'a mut BusPirate, index: u8) -> Result<Self> {
+        if index >= PIN_COUNT {
+            return Err(Error::Device(format!(
+                "pin {index} out of range; the Bus Pirate has IO0-IO{}",
+                PIN_COUNT - 1
+            )));
+        }
+        Ok(Self { bp, bit: 1 << index })
+    }
+
+    /// Make the pin an input (high-impedance).
+    pub fn set_as_input(&mut self) -> Result<()> {
+        self.bp.configure(ConfigurationRequestT {
+            io_direction_mask: self.bit,
+            io_direction: 0,
+            ..Default::default()
+        })
+    }
+
+    /// Make the pin an output without changing its level.
+    pub fn set_as_output(&mut self) -> Result<()> {
+        self.bp.configure(ConfigurationRequestT {
+            io_direction_mask: self.bit,
+            io_direction: self.bit,
+            ..Default::default()
+        })
+    }
+
+    fn drive(&mut self, high: bool) -> Result<()> {
+        // Set direction and level together, so a pin that was an input is
+        // driven correctly by a bare set_high()/set_low() as the trait implies.
+        self.bp.configure(ConfigurationRequestT {
+            io_direction_mask: self.bit,
+            io_direction: self.bit,
+            io_value_mask: self.bit,
+            io_value: if high { self.bit } else { 0 },
+            ..Default::default()
+        })
+    }
+
+    fn level(&mut self) -> Result<bool> {
+        Ok(self.bp.status()?.io_value & self.bit != 0)
+    }
+}
+
+impl ErrorType for Pin<'_> {
+    type Error = Error;
+}
+
+impl OutputPin for Pin<'_> {
+    fn set_low(&mut self) -> Result<()> {
+        self.drive(false)
+    }
+
+    fn set_high(&mut self) -> Result<()> {
+        self.drive(true)
+    }
+}
+
+impl StatefulOutputPin for Pin<'_> {
+    /// Reads the pin back rather than caching, so this reflects what the pin
+    /// is actually at — including a driven-low bus fighting the output.
+    fn is_set_high(&mut self) -> Result<bool> {
+        self.level()
+    }
+
+    fn is_set_low(&mut self) -> Result<bool> {
+        Ok(!self.level()?)
+    }
+}
+
+impl InputPin for Pin<'_> {
+    fn is_high(&mut self) -> Result<bool> {
+        self.level()
+    }
+
+    fn is_low(&mut self) -> Result<bool> {
+        Ok(!self.level()?)
+    }
+}
+
+/// A blocking [`embedded_hal::delay::DelayNs`] implementation.
+///
+/// Driver crates routinely need a delay alongside a bus; this saves callers
+/// writing their own. Resolution is whatever `std::thread::sleep` gives, which
+/// is coarse next to the ~5 ms round trips anyway.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Delay;
+
+impl embedded_hal::delay::DelayNs for Delay {
+    fn delay_ns(&mut self, ns: u32) {
+        std::thread::sleep(std::time::Duration::from_nanos(u64::from(ns)));
     }
 }

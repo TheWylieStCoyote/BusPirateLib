@@ -54,7 +54,7 @@ impl Transport {
         Ok(())
     }
 
-    fn send(&mut self, payload: &[u8]) -> Result<()> {
+    pub(crate) fn send(&mut self, payload: &[u8]) -> Result<()> {
         let mut frame = cobs::encode_vec(payload);
         frame.push(FRAME_DELIMITER);
         self.port.write_all(&frame)?;
@@ -64,7 +64,7 @@ impl Transport {
         Ok(())
     }
 
-    fn recv(&mut self) -> Result<Vec<u8>> {
+    pub(crate) fn recv(&mut self) -> Result<Vec<u8>> {
         let mut chunk = [0u8; 1024];
         loop {
             // A delimiter already sitting in `pending` completes a frame without

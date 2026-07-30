@@ -43,6 +43,23 @@ pub enum Error {
     /// simultaneous bidirectional transfer.
     #[error("full-duplex SPI transfer is not supported by the BPIO2 data model")]
     FullDuplexUnsupported,
+
+    /// A transfer larger than the active mode accepts.
+    #[error("{direction} of {got} bytes exceeds the mode limit of {limit}")]
+    TransferTooLarge {
+        direction: &'static str,
+        got: usize,
+        limit: u32,
+    },
+
+    /// The port opened but nothing answered a BPIO2 request. Almost always the
+    /// device is in a different binmode, which enumerates fine but never
+    /// replies.
+    #[error(
+        "no BPIO2 response from {path}: check the device is in BPIO2 binmode \
+         (run `binmode` on the terminal port) and that this is the second CDC interface"
+    )]
+    NotBpio2 { path: String },
 }
 
 impl embedded_hal::i2c::Error for Error {
@@ -54,5 +71,11 @@ impl embedded_hal::i2c::Error for Error {
 impl embedded_hal::spi::Error for Error {
     fn kind(&self) -> embedded_hal::spi::ErrorKind {
         embedded_hal::spi::ErrorKind::Other
+    }
+}
+
+impl embedded_hal::digital::Error for Error {
+    fn kind(&self) -> embedded_hal::digital::ErrorKind {
+        embedded_hal::digital::ErrorKind::Other
     }
 }

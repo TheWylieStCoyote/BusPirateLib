@@ -50,7 +50,9 @@ fn to_py(err: Error) -> PyErr {
         Error::Io(_) | Error::Serial(_) => PyOSError::new_err(err.to_string()),
         Error::FullDuplexUnsupported => PyNotImplementedError::new_err(err.to_string()),
         Error::ModeUnavailable { .. } => ModeUnavailableError::new_err(err.to_string()),
-        Error::Device(_) => DeviceError::new_err(err.to_string()),
+        // Both are device-reported faults from the caller's point of view.
+        Error::Device(_) | Error::TransferTooLarge { .. } => DeviceError::new_err(err.to_string()),
+        Error::NotBpio2 { .. } => PyTimeoutError::new_err(err.to_string()),
         _ => BusPirateError::new_err(err.to_string()),
     }
 }

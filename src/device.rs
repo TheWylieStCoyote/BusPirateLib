@@ -20,6 +20,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1000);
 /// An open connection to a Bus Pirate's BPIO2 binmode port.
 pub struct BusPirate {
     transport: Transport,
+    /// Transfer limits for the active mode, refreshed on every mode entry.
+    /// Zero means "not yet known" and disables the check.
+    max_write: u32,
+    max_read: u32,
 }
 
 impl BusPirate {
@@ -32,7 +36,19 @@ impl BusPirate {
     pub fn open_with_timeout(path: &str, timeout: Duration) -> Result<Self> {
         Ok(Self {
             transport: Transport::open(path, timeout)?,
+            max_write: 0,
+            max_read: 0,
         })
+    }
+
+    /// Largest write the active mode accepts, in bytes. Zero until a mode is entered.
+    pub fn max_write(&self) -> u32 {
+        self.max_write
+    }
+
+    /// Largest read the active mode accepts, in bytes. Zero until a mode is entered.
+    pub fn max_read(&self) -> u32 {
+        self.max_read
     }
 
     /// Raise the response timeout — worth doing before long reads or a self-test.
@@ -56,7 +72,96 @@ impl BusPirate {
             mode: Some(mode.to_string()),
             mode_configuration: Some(Box::new(config)),
             ..Default::default()
+        })?;
+        // Transfer limits are mode-dependent, so refresh them on every entry.
+        let status = self.status()?;
+        self.max_write = status.mode_max_write;
+        self.max_read = status.mode_max_read;
+        Ok(())
+    }
+
+    /// One I2C transaction: START, `address`+R/W, `write`, an optional read of
+    /// `read_len` bytes, and a STOP if `stop`.
+    ///
+    /// `address` is 7-bit; the firmware sets the read/write bit itself. This is
+    /// the low-level entry point shared by [`crate::i2c::I2c`] and the Python
+    /// bindings, so the framing lives in exactly one place.
+    pub fn i2c_exchange(
+        &mut self,
+        address: u8,
+        write: &[u8],
+        read_len: usize,
+        stop: bool,
+    ) -> Result<Vec<u8>> {
+        // +1 for the address byte the firmware expects to lead the buffer.
+        self.check_limits(write.len() + 1, read_len)?;
+
+        let mut data_write = Vec::with_capacity(write.len() + 1);
+        data_write.push(address << 1);
+        data_write.extend_from_slice(write);
+
+        self.transfer(DataRequestT {
+            start_main: true,
+            data_write: Some(data_write),
+            bytes_read: to_u16(read_len)?,
+            stop_main: stop,
+            ..Default::default()
         })
+    }
+
+    /// Probe every non-reserved 7-bit I2C address; returns those that ACK.
+    ///
+    /// The bus must be powered and pulled up, or every address appears to
+    /// acknowledge. See [`crate::i2c::I2c::scan`] for the full caveat.
+    pub fn i2c_scan(&mut self) -> Result<Vec<u8>> {
+        let mut found = Vec::new();
+        for address in 0x08..=0x77u8 {
+            // A zero-length write is the conventional presence probe: the
+            // target NAKs the address byte if nothing is listening.
+            if self.i2c_exchange(address, &[], 0, true).is_ok() {
+                found.push(address);
+            }
+        }
+        Ok(found)
+    }
+
+    /// One SPI transaction: `write` then a read of `read_len` bytes, with
+    /// `start`/`stop` driving chip select.
+    ///
+    /// Low-level entry point shared by [`crate::spi::Spi`] and the Python
+    /// bindings.
+    pub fn spi_exchange(
+        &mut self,
+        write: &[u8],
+        read_len: usize,
+        start: bool,
+        stop: bool,
+    ) -> Result<Vec<u8>> {
+        self.check_limits(write.len(), read_len)?;
+
+        self.transfer(DataRequestT {
+            start_main: start,
+            data_write: (!write.is_empty()).then(|| write.to_vec()),
+            bytes_read: to_u16(read_len)?,
+            stop_main: stop,
+            ..Default::default()
+        })
+    }
+
+    fn check_limits(&self, write_len: usize, read_len: usize) -> Result<()> {
+        if self.max_write > 0 && write_len as u64 > self.max_write as u64 {
+            return Err(Error::Device(format!(
+                "write of {write_len} bytes exceeds the mode limit of {}",
+                self.max_write
+            )));
+        }
+        if self.max_read > 0 && read_len as u64 > self.max_read as u64 {
+            return Err(Error::Device(format!(
+                "read of {read_len} bytes exceeds the mode limit of {}",
+                self.max_read
+            )));
+        }
+        Ok(())
     }
 
     /// Enter I2C mode and return a bus handle.
@@ -152,6 +257,15 @@ impl BusPirate {
         check(parsed.error.as_deref())?;
         Ok(parsed.contents)
     }
+}
+
+/// `bytes_read` is a 16-bit field in the schema.
+fn to_u16(read_len: usize) -> Result<u16> {
+    u16::try_from(read_len).map_err(|_| {
+        Error::Device(format!(
+            "read of {read_len} bytes exceeds the 65535-byte field width"
+        ))
+    })
 }
 
 /// Treat a non-empty `error` string anywhere in the response as a failure.

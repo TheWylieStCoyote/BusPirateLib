@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.9,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "buspirate"
+description = "Python bindings for the Bus Pirate 5/6 BPIO2 binary interface"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+readme = "README.md"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: System :: Hardware :: Hardware Drivers",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.maturin]
+features = ["python"]
+module-name = "buspirate._buspirate"
+python-source = "python"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+markers = [
+    "hardware: requires a connected Bus Pirate in BPIO2 binmode",
+]

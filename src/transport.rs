@@ -19,6 +19,29 @@ const NOMINAL_BAUD: u32 = 115_200;
 
 const FRAME_DELIMITER: u8 = 0x00;
 
+/// Longest run of bytes rendered in a log line before truncating.
+///
+/// A mode's transfer limit is 512 bytes, and a full dump of that swamps the
+/// surrounding context — the interesting part of a frame is almost always its
+/// head.
+const HEX_DUMP_LIMIT: usize = 48;
+
+/// Render bytes for a log line, truncating long ones but saying so.
+fn hex(bytes: &[u8]) -> String {
+    let shown = bytes.len().min(HEX_DUMP_LIMIT);
+    let mut out = String::with_capacity(shown * 3 + 16);
+    for (i, b) in bytes[..shown].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    if bytes.len() > shown {
+        out.push_str(&format!(" ... (+{} more)", bytes.len() - shown));
+    }
+    out
+}
+
 pub struct Transport {
     port: Box<dyn SerialPort>,
     /// Carries over bytes read past the end of one frame into the next read.
@@ -44,6 +67,13 @@ impl Transport {
 
     /// Discard any buffered input. Useful after a timeout to resynchronise.
     pub fn flush_input(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            log::debug!(
+                "discarding {} buffered bytes: {}",
+                self.pending.len(),
+                hex(&self.pending)
+            );
+        }
         self.pending.clear();
         self.port.clear(serialport::ClearBuffer::Input)?;
         Ok(())
@@ -63,6 +93,14 @@ impl Transport {
     pub(crate) fn send(&mut self, payload: &[u8]) -> Result<()> {
         let mut frame = cobs::encode_vec(payload);
         frame.push(FRAME_DELIMITER);
+
+        log::trace!(
+            "tx {} bytes ({} encoded): {}",
+            payload.len(),
+            frame.len(),
+            hex(payload)
+        );
+
         self.port.write_all(&frame)?;
         // Deliberately no flush(): serialport's flush is tcdrain(), which hangs
         // indefinitely on Linux cdc_acm ttys. write_all has already handed the
@@ -79,15 +117,45 @@ impl Transport {
                 let encoded: Vec<u8> = self.pending.drain(..=end).take(end).collect();
                 if encoded.is_empty() {
                     // Stray delimiter (idle padding or a resync marker); keep looking.
+                    log::debug!("skipped a stray frame delimiter");
                     continue;
                 }
-                return cobs::decode_vec(&encoded).map_err(|_| Error::Cobs);
+                return match cobs::decode_vec(&encoded) {
+                    Ok(decoded) => {
+                        log::trace!("rx {} bytes: {}", decoded.len(), hex(&decoded));
+                        Ok(decoded)
+                    }
+                    Err(_) => {
+                        // Usually a partial frame left by an earlier abandoned
+                        // exchange, which is worth seeing rather than just
+                        // getting Error::Cobs back.
+                        log::warn!(
+                            "COBS decode failed on {} encoded bytes: {}",
+                            encoded.len(),
+                            hex(&encoded)
+                        );
+                        Err(Error::Cobs)
+                    }
+                };
             }
 
             match self.port.read(&mut chunk) {
-                Ok(0) => return Err(Error::Timeout),
-                Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::TimedOut => return Err(Error::Timeout),
+                Ok(0) => {
+                    log::debug!("read returned 0 bytes; treating as a timeout");
+                    return Err(Error::Timeout);
+                }
+                Ok(n) => {
+                    log::trace!("read {n} bytes ({} buffered)", self.pending.len() + n);
+                    self.pending.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::TimedOut => {
+                    log::debug!(
+                        "timed out after {:?} with {} bytes buffered",
+                        self.port.timeout(),
+                        self.pending.len()
+                    );
+                    return Err(Error::Timeout);
+                }
                 Err(e) => return Err(Error::Io(e)),
             }
         }

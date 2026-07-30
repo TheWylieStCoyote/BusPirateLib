@@ -256,6 +256,48 @@ which blocks forever on a Linux `cdc_acm` tty whose peer isn't reading.
 nominate 3 Mbaud, but on Linux that is a non-standard divisor and `open()` can
 block, so this crate uses 115200.
 
+## Logging
+
+The crate logs through the [`log`](https://docs.rs/log) facade, so install any
+backend you like. It is silent unless one is installed, and the examples use
+`env_logger`:
+
+```sh
+RUST_LOG=buspiratelib=debug cargo run --example status    # notable events
+RUST_LOG=buspiratelib=trace cargo run --example status    # every frame, hex
+```
+
+```
+TRACE buspiratelib::transport  tx 36 bytes (38 encoded): 10 00 00 00 0c 00 0c 00 ...
+DEBUG buspiratelib::transport  timed out after 1s with 0 bytes buffered
+```
+
+What each level covers:
+
+| Level | Events |
+| --- | --- |
+| `trace` | every frame sent and received, hex-dumped (truncated past 48 bytes) |
+| `debug` | mode entry and limits, timeouts, discarded buffers, stashed async data, the LED workaround firing |
+| `warn` | a COBS decode failure, or a stale reply discarded because it did not match the expected response type |
+
+Those two warnings are the ones worth watching. A discarded stale reply means an
+earlier request timed out and was answered late — the desync this crate now
+handles, and the signal that something upstream gave up.
+
+Adding a backend to a library consumer:
+
+```toml
+[dependencies]
+env_logger = "0.11"
+```
+
+```rust
+env_logger::init();   // silent unless RUST_LOG is set
+```
+
+The Python bindings do not yet forward these to Python's `logging`; that would
+need `pyo3-log`.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs two jobs on Ubuntu, both with

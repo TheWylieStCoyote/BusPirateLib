@@ -187,6 +187,12 @@ impl BusPirate {
         let status = self.status()?;
         self.max_write = status.mode_max_write;
         self.max_read = status.mode_max_read;
+        log::debug!(
+            "entered {mode} (device reports {:?}); limits write={} read={}",
+            status.mode_current,
+            self.max_write,
+            self.max_read
+        );
         Ok(())
     }
 
@@ -318,7 +324,16 @@ impl BusPirate {
         match result {
             // Only for a write that actually carried data: a zero-byte
             // transaction reports honestly and is left alone.
-            Err(Error::Device(msg)) if !data.is_empty() && msg == LED_MISREPORTED_WRITE => Ok(()),
+            Err(Error::Device(msg)) if !data.is_empty() && msg == LED_MISREPORTED_WRITE => {
+                // Logged because this is the one place the crate ignores a
+                // device-reported error; if LED writes ever misbehave, this
+                // line is the first thing to look at.
+                log::debug!(
+                    "ignoring the firmware's bogus {msg:?} for a {}-byte LED write",
+                    data.len()
+                );
+                Ok(())
+            }
             other => other.map(|_| ()),
         }
     }
@@ -553,12 +568,21 @@ impl BusPirate {
             if let ResponsePacketContentsT::DataResponse(r) = &parsed.contents
                 && r.is_async
             {
-                self.async_data
-                    .push(r.data_read.clone().unwrap_or_default());
+                let data = r.data_read.clone().unwrap_or_default();
+                log::debug!("stashed {} bytes of unsolicited data", data.len());
+                self.async_data.push(data);
                 continue;
             }
 
             if !expected.matches(&parsed.contents) {
+                // Almost certainly a late answer to a request that already timed
+                // out. Worth a warning: it means an earlier call gave up, and
+                // seeing this is how you'd notice.
+                log::warn!(
+                    "discarding a {} while waiting for a {expected:?} — \
+                     probably a late reply to an abandoned request",
+                    response_kind_name(&parsed.contents)
+                );
                 continue;
             }
             return Ok(parsed.contents);
@@ -573,6 +597,16 @@ enum ResponseKind {
     Status,
     Configuration,
     Data,
+}
+
+/// The variant actually received, for log messages.
+fn response_kind_name(contents: &ResponsePacketContentsT) -> &'static str {
+    match contents {
+        ResponsePacketContentsT::StatusResponse(_) => "StatusResponse",
+        ResponsePacketContentsT::ConfigurationResponse(_) => "ConfigurationResponse",
+        ResponsePacketContentsT::DataResponse(_) => "DataResponse",
+        ResponsePacketContentsT::NONE => "NONE",
+    }
 }
 
 impl ResponseKind {

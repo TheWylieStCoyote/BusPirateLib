@@ -11,12 +11,21 @@ serialport = { version = "4.9", features = ["usbportinfo-interface"] }
 thiserror = "2"
 embedded-hal = "1.0"
 cobs = "0.5"
+# Facade only: compiles to a cheap level check when no logger is installed, so
+# it stays non-optional. Debugging this protocol without frame dumps is
+# painful, and needing to recompile with a feature to get them is friction at
+# exactly the wrong moment.
+log = "0.4"
 pyo3 = { version = "0.29", optional = true }
 
 [features]
 # Python bindings, built by maturin. Off by default so the plain Rust build
 # and `cargo test` are unaffected.
 python = ["dep:pyo3", "pyo3/extension-module"]
+
+[dev-dependencies]
+# So examples can surface the crate's logs via RUST_LOG.
+env_logger = "0.11"
 
 [lib]
 name = "buspiratelib"

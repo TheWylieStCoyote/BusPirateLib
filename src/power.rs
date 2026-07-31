@@ -8,6 +8,9 @@ use crate::device::BusPirate;
 use crate::error::Result;
 
 /// Measured and configured supply state, from a status query.
+/// Callers receive this from a status query rather than building it, so it is
+/// `#[non_exhaustive]`: the supply fields track the schema and may grow.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PsuStatus {
     pub enabled: bool,

@@ -4,6 +4,14 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// # Non-exhaustive
+///
+/// Marked `#[non_exhaustive]` because this grows: nearly every firmware quirk
+/// found in this project has produced a new variant. Without it, adding one
+/// would break every downstream `match` that listed the variants, making it a
+/// major-version change each time. Callers outside this crate must include a
+/// `_ =>` arm, which then absorbs future variants as a minor bump.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("serial port error: {0}")]

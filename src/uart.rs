@@ -22,6 +22,9 @@ pub const MODE_NAME: &str = "UART";
 ///
 /// The wire protocol carries this as a single bool, so only these two are
 /// expressible; odd parity is not available.
+/// `#[non_exhaustive]`: the protocol carries a bool today, but odd parity would
+/// be the obvious addition if that ever widens.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Parity {
     #[default]

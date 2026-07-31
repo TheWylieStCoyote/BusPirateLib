@@ -22,6 +22,9 @@ use crate::error::{Error, Result};
 pub const PIN_COUNT: u8 = 8;
 
 /// A snapshot of every IO pin.
+/// Returned by a snapshot rather than constructed, so `#[non_exhaustive]` lets
+/// the pin fields follow the schema without a breaking change.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinState {
     /// Bit per pin: 1 = output, 0 = input.

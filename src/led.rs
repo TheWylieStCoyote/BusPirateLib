@@ -29,6 +29,8 @@ pub const MODE_NAME: &str = "LED";
 pub const MAX_BRIGHTNESS: u8 = 31;
 
 /// Which kind of LED chain is attached.
+/// `#[non_exhaustive]`: further LED chip families are plausible.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LedType {
     /// WS2812 / NeoPixel on IO0. Three bytes per LED, GRB order.

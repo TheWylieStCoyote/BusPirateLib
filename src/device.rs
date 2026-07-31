@@ -78,6 +78,10 @@ impl BitOrder {
 /// into* — stable as long as the cabling is — and not as a property of the
 /// device itself. Probe [`BusPirate::status`] after opening if you need to
 /// confirm hardware or firmware revision.
+/// `#[non_exhaustive]`: identification is an open problem (see above), so this
+/// is likely to gain fields — a USB topology path, or a real serial read from
+/// the terminal interface.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     /// Serial port path of the binmode interface, e.g. `/dev/ttyACM2`.
@@ -722,6 +726,13 @@ fn check(error: Option<&str>) -> Result<()> {
 }
 
 /// A snapshot of everything the device reports about itself.
+/// # Non-exhaustive
+///
+/// This mirrors the BPIO2 `StatusResponse`, and upstream is actively extending
+/// that schema — the device reports 2.0 while the published schema is at 2.2.
+/// Regenerating could add fields, so the struct is `#[non_exhaustive]` to keep
+/// that a minor change rather than breaking downstream struct literals.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Status {
     pub bpio_version: (u8, u16),

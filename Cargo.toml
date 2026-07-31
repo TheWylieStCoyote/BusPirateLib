@@ -4,6 +4,19 @@ version = "0.1.0"
 edition = "2024"
 description = "Host-side driver for the Bus Pirate 5/6 BPIO2 binary interface"
 license = "MIT"
+readme = "README.md"
+documentation = "https://docs.rs/buspiratelib"
+authors = ["Wylie Standage-Beier"]
+keywords = ["buspirate", "i2c", "spi", "embedded-hal", "hardware"]
+categories = ["embedded", "hardware-support", "development-tools::debugging"]
+# Edition 2024 needs 1.85, but the crate also uses let-chains, which stabilised
+# for that edition in 1.88. Without this declared, an older toolchain fails with
+# a parse error rather than a version message.
+rust-version = "1.88"
+# `repository` is deliberately absent: there is no remote yet, and pointing it
+# at a URL that does not exist would be worse than omitting it. Add it before
+# publishing - crates.io shows it prominently.
+exclude = ["/.venv", "/tmp", "/python/tests", "/.github"]
 
 [dependencies]
 flatbuffers = "25"
@@ -41,8 +54,14 @@ crate-type = ["cdylib", "rlib"]
 [package.metadata.docs.rs]
 # Deliberately NOT all-features: `python` turns on pyo3/extension-module, which
 # exists to build a Python extension and is not what a Rust API doc build wants.
-# List Rust-facing optional features here as they land (e.g. "async").
+# `async` is Rust-facing and should be listed here once feat/async_rust merges;
+# naming a feature that does not exist fails the docs build.
 features = []
+# Build the docs for one target only. This crate is Linux-shaped (serialport
+# links libudev) and has never been built elsewhere, so promising other targets
+# would be misleading.
+default-target = "x86_64-unknown-linux-gnu"
+targets = ["x86_64-unknown-linux-gnu"]
 # Lets items be annotated with #[cfg_attr(docsrs, doc(cfg(...)))] so
 # feature-gated APIs are visibly marked in the rendered docs.
 rustdoc-args = ["--cfg", "docsrs"]

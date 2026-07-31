@@ -17,7 +17,7 @@ rev 2.
 | `embedded-hal` 1.0 | `I2c`, `SpiDevice`, `SpiBus`, `OutputPin`/`InputPin`, `DelayNs`, plus `embedded-io` for UART |
 | Python bindings | full parity, type stubs, `py.typed` |
 | Tests | 19 Rust (all offline), 36 Python (26 need hardware, auto-skip) |
-| CI | Rust + Python jobs, `-D warnings`; **never run — no git remote** |
+| CI | Rust + Python jobs, `-D warnings`; on GitHub, runs on push |
 | Logging | `log` facade, `trace` frames / `debug` events / `warn` anomalies |
 
 Two unmerged branches, each 1 commit ahead and 9 behind:
@@ -108,7 +108,6 @@ Every further commit to `master` widens the gap.
 - **Packaging metadata**: `repository`, `keywords`, `categories`, `readme`, and
   `rust-version`. The MSRV is roughly 1.88 (edition 2024 plus let-chains) and is
   undeclared, so older toolchains fail confusingly.
-- **A git remote**, without which CI and docs.rs never run at all.
 
 ### Substantial
 

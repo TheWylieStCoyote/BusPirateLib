@@ -13,9 +13,7 @@ categories = ["embedded", "hardware-support", "development-tools::debugging"]
 # for that edition in 1.88. Without this declared, an older toolchain fails with
 # a parse error rather than a version message.
 rust-version = "1.88"
-# `repository` is deliberately absent: there is no remote yet, and pointing it
-# at a URL that does not exist would be worse than omitting it. Add it before
-# publishing - crates.io shows it prominently.
+repository = "https://github.com/TheWylieStCoyote/BusPirateLib"
 exclude = ["/.venv", "/tmp", "/python/tests", "/.github"]
 
 [dependencies]

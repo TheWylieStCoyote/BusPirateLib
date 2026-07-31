@@ -60,6 +60,15 @@ pub enum Error {
         limit: u32,
     },
 
+    /// No Bus Pirate could be found, or the choice between several was
+    /// ambiguous.
+    ///
+    /// Distinct from [`Error::Device`], which means the device answered and
+    /// reported a failure — here nothing answered at all, and rendering it as
+    /// "Bus Pirate reported: no Bus Pirate found" would be nonsense.
+    #[error("{0}")]
+    NoDevice(String),
+
     /// The port opened but nothing answered a BPIO2 request. Almost always the
     /// device is in a different binmode, which enumerates fine but never
     /// replies.

@@ -56,6 +56,8 @@ fn to_py(err: Error) -> PyErr {
         // Both are device-reported faults from the caller's point of view.
         Error::Device(_) | Error::TransferTooLarge { .. } => DeviceError::new_err(err.to_string()),
         Error::NotBpio2 { .. } => PyTimeoutError::new_err(err.to_string()),
+        // Nothing to talk to, which is an environment problem, not a device one.
+        Error::NoDevice(_) => PyOSError::new_err(err.to_string()),
         _ => BusPirateError::new_err(err.to_string()),
     }
 }

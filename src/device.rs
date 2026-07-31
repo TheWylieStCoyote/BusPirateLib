@@ -204,7 +204,7 @@ impl BusPirate {
                         serialport::SerialPortType::UsbPort(u)
                             if u.vid == USB_VID && u.pid == USB_PID)
                 });
-                Err(Error::Device(if any {
+                Err(Error::NoDevice(if any {
                     "found a Bus Pirate but no binmode interface; \
                      is it enumerating both CDC ports?"
                         .to_string()
@@ -212,7 +212,7 @@ impl BusPirate {
                     "no Bus Pirate found on any serial port".to_string()
                 }))
             }
-            _ => Err(Error::Device(format!(
+            _ => Err(Error::NoDevice(format!(
                 "{} Bus Pirates attached ({}); use find_all() and pick one",
                 found.len(),
                 found

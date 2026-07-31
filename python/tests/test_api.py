@@ -98,6 +98,8 @@ def test_find_matches_find_all():
     if len(devices) == 1:
         assert buspirate.find() == devices[0]["port"]
     else:
-        # Zero or several: find() must refuse rather than guess.
-        with pytest.raises(buspirate.BusPirateError):
+        # Zero or several: find() must refuse rather than guess. "nothing
+        # attached" maps to OSError, matching how Serial and Io errors map -
+        # it is an environment problem, not something the device reported.
+        with pytest.raises((OSError, buspirate.BusPirateError)):
             buspirate.find()

@@ -31,11 +31,16 @@ cobs = "0.5"
 # exactly the wrong moment.
 log = "0.4"
 pyo3 = { version = "0.29", optional = true }
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [features]
 # Python bindings, built by maturin. Off by default so the plain Rust build
 # and `cargo test` are unaffected.
 python = ["dep:pyo3", "pyo3/extension-module"]
+# The `buspirate` command-line tool. Optional so library users do not pull in
+# clap; install with `cargo install buspiratelib --features cli`.
+cli = ["dep:clap", "dep:serde_json"]
 
 [dev-dependencies]
 # So examples can surface the crate's logs via RUST_LOG.
@@ -48,6 +53,13 @@ name = "buspiratelib"
 path = "src/lib.rs"
 # cdylib for the Python extension module, rlib so Rust consumers still work.
 crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "buspirate"
+path = "src/bin/buspirate/main.rs"
+# Without this the binary is auto-discovered and built unconditionally, which
+# fails for anyone who has not enabled the feature.
+required-features = ["cli"]
 
 [package.metadata.docs.rs]
 # Deliberately NOT all-features: `python` turns on pyo3/extension-module, which

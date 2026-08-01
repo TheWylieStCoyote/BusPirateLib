@@ -43,7 +43,7 @@ with BusPirate('/dev/ttyACM2') as bp:
     bp.enter_mode('HiZ')"
 ```
 
-**Published docs and firmware disagree, repeatedly.** Eight cases so far, each
+**Published docs and firmware disagree, repeatedly.** Ten cases so far, each
 found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 
 | Finding | Consequence |
@@ -56,6 +56,19 @@ found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 | UART `bytes_read: N` blocks for **1 s per byte** (`bpio_uart.c:33`), the clock resetting on each arrival | any host timeout under N seconds desyncs the stream rather than failing cleanly |
 | A UART read timeout **discards bytes already taken from the FIFO** (`data_read_truncate(B, 0)`, `bpio.c:666`) | received data is lost, not delayed |
 | Unsolicited `is_async` push is emitted **only while no request is outstanding** (`bpio.c:790`) | polling to monitor a line suppresses the data it is polling for |
+| **UART receive does nothing unless the supply is on** — the IO direction buffers are unpowered otherwise | TX never drives; reads fail with a message identical to a wiring fault |
+| A spurious `0x00` **intermittently** precedes unsolicited UART data | a monitor shows a leading NUL that nobody transmitted |
+
+Both of the last two were measured with a jumper from IO4 to IO5, not read out
+of source. With the supply off no byte ever arrives; with it on the loopback is
+byte-exact. Reproduce with `cargo run --example uart_loopback`.
+
+The stray NUL is **not** reliably reproducible and should not be treated as
+characterised: four consecutive runs showed it, the next ten did not, across
+mode transitions, resets and power cycles. It has only ever appeared on the
+unsolicited path, never through an immediate `read` or `write_read`. Worth
+another look if it starts corrupting something; recorded here so the next
+person does not mistake it for their wiring.
 
 Two further notes on that last group. `Protocol request failed` is a single
 string covering "the mode handler returned non-zero" (`bpio.c:665`); in UART

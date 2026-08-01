@@ -3,12 +3,30 @@
 //! Unlike I2C, SPI and 1-Wire, UART has no framing conditions: a transaction
 //! is just `data_write` and/or `bytes_read`, with `start`/`stop` unused.
 //!
+//! # The supply must be on
+//!
+//! **Enable the power supply before expecting to receive anything.** The IO
+//! pins run through direction buffers that are unpowered when the supply is
+//! off, so TX does not drive and RX reads nothing. The failure is silent: reads
+//! return `Protocol request failed`, which is the firmware's generic string for
+//! "my receive timeout expired", and looks exactly like a wiring fault.
+//!
+//! Measured with a jumper from IO4 to IO5: supply off, no byte ever arrives;
+//! supply on, the loopback is byte-exact.
+//!
 //! # Unsolicited receive
 //!
 //! UART is the one mode where the device sends data you did not ask for. Bytes
 //! arriving on RX are pushed as `DataResponse` frames flagged `is_async`, which
 //! the transport sets aside rather than mistaking for a reply. Drain them with
-//! [`Uart::read_async`].
+//! [`Uart::monitor`], which waits, or [`Uart::read_async`], which does not.
+//!
+//! A spurious leading `0x00` sometimes appears on the receive path after
+//! entering UART mode. It showed up on four consecutive runs and then on none
+//! of the next ten, across mode transitions, resets and power cycles, so the
+//! trigger is not known. It has only ever been seen through the unsolicited
+//! route, never through an immediate `read` or `write_read`. Treat a lone
+//! leading NUL from [`Uart::monitor`] as suspect rather than as data.
 
 use std::collections::VecDeque;
 use std::time::Duration;

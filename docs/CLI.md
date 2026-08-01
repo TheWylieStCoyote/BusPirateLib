@@ -253,12 +253,17 @@ development:
 Remaining: `logic` capture, which waits on `feat/sump_logic`; colour output and
 `--no-color`; and the `pins watch` aliasing warning.
 
-Not verified against hardware: that `uart monitor` actually *displays* received
-bytes. It is confirmed to listen without desynchronising, to honour `--seconds`
-and Ctrl-C, and the firmware's async push is confirmed present in the running
-build (`d821f13`) despite the device advertising BPIO 2.0 — but with nothing
-wired to IO5 no byte has ever arrived to be printed. A jumper from IO4 to IO5
-and a `uart write` would settle it.
+`uart monitor` is now verified end to end against a jumper from IO4 to IO5:
+bytes transmitted on TX are pushed back unsolicited and printed, batched two or
+three at a time as the firmware's 200 us coalescing window predicts. Reproduce
+with `cargo run --example uart_loopback`.
+
+Two things that test turned up, both worth knowing before blaming your wiring:
+**receive does nothing with the supply off**, because the IO direction buffers
+are unpowered, and the failure is indistinguishable from a broken connection.
+And a spurious `0x00` **sometimes** precedes the real data — seen on four runs
+and then not on the next ten, trigger unidentified — so a lone leading NUL from
+`monitor` is suspect rather than data.
 
 ## A rule that had to be learned twice
 

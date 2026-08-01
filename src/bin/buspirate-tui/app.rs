@@ -9,23 +9,35 @@ use crate::logbuf::LogBuffer;
 /// Scrollback kept for the UART terminal.
 const UART_SCROLLBACK: usize = 2000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Panel {
     Pins,
     I2c,
     Spi,
+    OneWire,
     Uart,
     Log,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 5] = [Panel::Pins, Panel::I2c, Panel::Spi, Panel::Uart, Panel::Log];
+    /// Every panel, in tab order. Anything missing here is unreachable by
+    /// `tab` and absent from the footer, which is easy to do and invisible
+    /// until someone tries — hence `every_panel_is_reachable` below.
+    pub const ALL: [Panel; 6] = [
+        Panel::Pins,
+        Panel::I2c,
+        Panel::Spi,
+        Panel::OneWire,
+        Panel::Uart,
+        Panel::Log,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Panel::Pins => "Pins",
             Panel::I2c => "I2C",
             Panel::Spi => "SPI",
+            Panel::OneWire => "1-Wire",
             Panel::Uart => "UART",
             Panel::Log => "Log",
         }
@@ -53,6 +65,7 @@ pub enum PromptKind {
     UartBaud,
     SpiReadLength,
     SpiSpeed,
+    OneWireReadLength,
 }
 
 pub struct I2cState {
@@ -72,6 +85,13 @@ pub struct SpiState {
     /// Bytes to clock out after the write, when not in duplex mode.
     pub read_length: usize,
     pub input: String,
+    pub history: VecDeque<Line>,
+}
+
+pub struct OneWireState {
+    pub connected: bool,
+    pub input: String,
+    pub read_length: usize,
     pub history: VecDeque<Line>,
 }
 
@@ -105,11 +125,14 @@ pub struct App {
     /// Last failure. Kept rather than shown once and lost: a poll that fails
     /// intermittently is exactly the thing you need to still be able to read.
     pub error: Option<String>,
-    /// A complaint about what was just typed. Separate from `error` because
-    /// that one is cleared by the next successful poll, which happens within
-    /// 200 ms — long enough to see the message flash and not read it. This one
-    /// survives until the next keypress.
-    pub usage: Option<String>,
+    /// Why the last thing you asked for did not happen — a mistyped byte, or a
+    /// command the device refused.
+    ///
+    /// Separate from `error`, which reports that *polling* is failing and is
+    /// cleared by the next good poll. That happens within 200 ms, which is long
+    /// enough to see a message flash past and not read it, so anything tied to
+    /// a deliberate action lives here and survives until the next keypress.
+    pub alert: Option<String>,
     pub note: Option<String>,
     pub panel: Panel,
     pub running: bool,
@@ -122,6 +145,7 @@ pub struct App {
     pub selected_pin: u8,
     pub i2c: I2cState,
     pub spi: SpiState,
+    pub onewire: OneWireState,
     pub uart: UartState,
     pub log: LogBuffer,
 }
@@ -132,7 +156,7 @@ impl App {
             target,
             snapshot: None,
             error: None,
-            usage: None,
+            alert: None,
             note: None,
             panel: Panel::Pins,
             running: true,
@@ -148,6 +172,12 @@ impl App {
                 duplex: true,
                 read_length: 4,
                 input: String::new(),
+                history: VecDeque::new(),
+            },
+            onewire: OneWireState {
+                connected: false,
+                input: String::new(),
+                read_length: 8,
                 history: VecDeque::new(),
             },
             uart: UartState {
@@ -176,6 +206,23 @@ impl App {
             self.spi.history.pop_front();
         }
         self.spi.history.push_back(Line { sent, text });
+    }
+
+    pub fn push_onewire(&mut self, sent: bool, text: String) {
+        if self.onewire.history.len() == UART_SCROLLBACK {
+            self.onewire.history.pop_front();
+        }
+        self.onewire.history.push_back(Line { sent, text });
+    }
+
+    /// True if the pull-ups are on, as far as the last reading knows.
+    ///
+    /// 1-Wire is meaningless without them: the bus idles high through a
+    /// pull-up, so with none a bare bus reports a device that is not there.
+    pub fn pullups_on(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.status.pullup_enabled)
     }
 
     pub fn push_uart(&mut self, sent: bool, text: String) {
@@ -266,6 +313,49 @@ mod tests {
             .iter()
             .map(|l| format!("{}{}", if l.sent { "> " } else { "" }, l.text))
             .collect()
+    }
+
+    #[test]
+    fn every_panel_is_reachable_by_tab_and_listed_in_the_footer() {
+        // The match forces this to fail compilation when a panel is added, so
+        // the list cannot silently fall behind the enum. It did once: `cargo
+        // fmt` reflowed ALL onto one line and an edit meant for it missed,
+        // leaving the new panel off the footer and out of the tab cycle.
+        for panel in [
+            Panel::Pins,
+            Panel::I2c,
+            Panel::Spi,
+            Panel::OneWire,
+            Panel::Uart,
+            Panel::Log,
+        ] {
+            let named = match panel {
+                Panel::Pins
+                | Panel::I2c
+                | Panel::Spi
+                | Panel::OneWire
+                | Panel::Uart
+                | Panel::Log => panel,
+            };
+            assert!(
+                Panel::ALL.contains(&named),
+                "{} is missing from Panel::ALL",
+                panel.title()
+            );
+        }
+    }
+
+    #[test]
+    fn tab_cycles_through_every_panel_and_returns_to_the_start() {
+        let mut panel = Panel::ALL[0];
+        for _ in 0..Panel::ALL.len() {
+            panel = panel.next();
+        }
+        assert_eq!(
+            panel,
+            Panel::ALL[0],
+            "tab does not return to where it began"
+        );
     }
 
     #[test]

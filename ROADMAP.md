@@ -43,7 +43,7 @@ with BusPirate('/dev/ttyACM2') as bp:
     bp.enter_mode('HiZ')"
 ```
 
-**Published docs and firmware disagree, repeatedly.** Eleven cases so far, each
+**Published docs and firmware disagree, repeatedly.** Twelve cases so far, each
 found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 
 | Finding | Consequence |
@@ -59,6 +59,22 @@ found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 | **The IO pins do nothing unless the supply is on** — the direction buffers are unpowered otherwise | UART never drives or receives, and a pin set high stays at 0.07 V while still reporting itself as an output |
 | A spurious `0x00` **intermittently** precedes unsolicited UART data | a monitor shows a leading NUL that nobody transmitted |
 | SPI **full duplex is available** via `start_alt`, described in the schema only as an "alternate start condition" | this crate returned `FullDuplexUnsupported` for two years' worth of an API that always worked |
+| 1-Wire reset **does** report presence through BPIO2 — but only with the pull-ups on | an earlier "verified on a bare bus" test was run without them, and concluded the opposite |
+
+The 1-Wire one is a lesson about verification rather than about firmware. 1-Wire
+is open drain: the bus idles high through a pull-up and devices answer by
+pulling it down, so with no pull-up the line never rises and a reset *always*
+reads a presence pulse. Testing a bare bus with the pull-ups off can only ever
+report a device, so the original experiment could not have found the truth.
+Measured: supply on and pull-ups off reports a device on an empty bus; pull-ups
+on correctly reports nothing. The claim shipped in `OneWire::reset`'s docs and
+in `buspirate onewire reset`'s output, and both are corrected.
+
+There is **no 1-Wire device search** over BPIO2, and there cannot be. The
+firmware implements the full MAXIM AN3684 ROM search (`onewire_library.c`), but
+exposes it only as a terminal command; BPIO2's data request moves whole bytes
+and the search needs bit-level control. One device at a time via READ ROM, or
+SKIP ROM to address them all.
 
 The SPI one is the clearest case yet for reading the firmware first. The schema
 field name says nothing; `bpio_spi.c` branches on it into a write loop that

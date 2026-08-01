@@ -154,11 +154,13 @@ fn run(
                     app.error = None;
                 }
                 Event::Failed(message) => app.error = Some(message),
+                Event::CommandFailed(message) => app.alert = Some(message),
                 Event::Note(message) => {
                     notes.push(message.clone());
                     app.note = Some(message);
                 }
                 Event::ScanResult(found) => app.i2c.found = Some(found),
+                Event::OneWireResult(text) => app.push_onewire(false, text),
                 Event::SpiResult(data) => {
                     let hex = data
                         .iter()
@@ -207,26 +209,28 @@ fn handle_key(app: &mut App, device: &Device, key: KeyEvent) {
     // Clearing on any keypress: a stale message next to a fresh action reads as
     // though the action failed.
     app.note = None;
-    app.usage = None;
+    app.alert = None;
 
     // The UART and SPI panels take printable keys for their input lines, so
     // panel switching there is tab only. Elsewhere the number keys work too.
-    let typing = matches!(app.panel, Panel::Uart | Panel::Spi);
+    let typing = matches!(app.panel, Panel::Uart | Panel::Spi | Panel::OneWire);
 
     match key.code {
         KeyCode::Tab => app.panel = app.panel.next(),
         _ if typing && app.panel == Panel::Spi => handle_spi_key(app, device, key),
+        _ if typing && app.panel == Panel::OneWire => handle_onewire_key(app, device, key),
         _ if typing => handle_uart_key(app, device, key),
         KeyCode::Char('q') | KeyCode::Esc => app.running = false,
         KeyCode::Char('1') => app.panel = Panel::Pins,
         KeyCode::Char('2') => app.panel = Panel::I2c,
         KeyCode::Char('3') => app.panel = Panel::Spi,
-        KeyCode::Char('4') => app.panel = Panel::Uart,
-        KeyCode::Char('5') => app.panel = Panel::Log,
+        KeyCode::Char('4') => app.panel = Panel::OneWire,
+        KeyCode::Char('5') => app.panel = Panel::Uart,
+        KeyCode::Char('6') => app.panel = Panel::Log,
         _ => match app.panel {
             Panel::Pins => handle_pins_key(app, device, key),
             Panel::I2c => handle_i2c_key(app, device, key),
-            Panel::Spi | Panel::Uart | Panel::Log => {}
+            Panel::Spi | Panel::OneWire | Panel::Uart | Panel::Log => {}
         },
     }
 }
@@ -255,7 +259,7 @@ fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
                             millivolts,
                             milliamps: 300,
                         }),
-                        Err(message) => app.usage = Some(message),
+                        Err(message) => app.alert = Some(message),
                     }
                 }
                 (PromptKind::SpiReadLength, Ok(length)) => {
@@ -270,13 +274,16 @@ fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
                         });
                     }
                 }
+                (PromptKind::OneWireReadLength, Ok(length)) => {
+                    app.onewire.read_length = length as usize;
+                }
                 (PromptKind::UartBaud, Ok(baud)) if baud > 0 => {
                     app.uart.baud = baud;
                     if app.uart.connected {
                         device.send(Command::UartEnter { baud });
                     }
                 }
-                (_, _) => app.usage = Some("not a number".to_string()),
+                (_, _) => app.alert = Some("not a number".to_string()),
             }
         }
         _ => {}
@@ -410,7 +417,7 @@ fn handle_spi_key(app: &mut App, device: &Device, key: KeyEvent) {
             // rather than confusing the device.
             match buspiratelib::hex::parse_bytes(std::slice::from_ref(&text)) {
                 Ok(bytes) if bytes.is_empty() => {
-                    app.usage = Some("nothing to send".to_string());
+                    app.alert = Some("nothing to send".to_string());
                 }
                 Ok(bytes) => {
                     app.push_spi(true, text);
@@ -422,7 +429,7 @@ fn handle_spi_key(app: &mut App, device: &Device, key: KeyEvent) {
                 }
                 Err(message) => {
                     app.spi.input = text;
-                    app.usage = Some(message);
+                    app.alert = Some(message);
                 }
             }
         }
@@ -430,6 +437,67 @@ fn handle_spi_key(app: &mut App, device: &Device, key: KeyEvent) {
             app.spi.input.pop();
         }
         KeyCode::Char(c) if !control => app.spi.input.push(c),
+        _ => {}
+    }
+}
+
+fn handle_onewire_key(app: &mut App, device: &Device, key: KeyEvent) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    if !app.onewire.connected {
+        if key.code == KeyCode::Enter {
+            device.send(Command::OneWireEnter);
+            app.onewire.connected = true;
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char('r') if control => {
+            app.push_onewire(true, "reset".to_string());
+            device.send(Command::OneWirePresence);
+        }
+        KeyCode::Char('o') if control => {
+            app.push_onewire(true, "read rom (33)".to_string());
+            device.send(Command::OneWireReadRom);
+        }
+        KeyCode::Char('k') if control => {
+            app.push_onewire(true, "skip rom (cc)".to_string());
+            device.send(Command::OneWireTransfer {
+                write: vec![0xcc],
+                read_length: 0,
+            });
+        }
+        KeyCode::Char('l') if control => app.onewire.history.clear(),
+        KeyCode::Char('n') if control => {
+            app.prompt = Some(Prompt {
+                label: "read bytes".to_string(),
+                input: app.onewire.read_length.to_string(),
+                kind: PromptKind::OneWireReadLength,
+            })
+        }
+        KeyCode::Enter => {
+            let text = std::mem::take(&mut app.onewire.input);
+            match buspiratelib::hex::parse_bytes(std::slice::from_ref(&text)) {
+                Ok(bytes) if bytes.is_empty() => {
+                    app.alert = Some("nothing to send".to_string());
+                }
+                Ok(bytes) => {
+                    app.push_onewire(true, text);
+                    device.send(Command::OneWireTransfer {
+                        write: bytes,
+                        read_length: app.onewire.read_length,
+                    });
+                }
+                Err(message) => {
+                    app.onewire.input = text;
+                    app.alert = Some(message);
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            app.onewire.input.pop();
+        }
+        KeyCode::Char(c) if !control => app.onewire.input.push(c),
         _ => {}
     }
 }

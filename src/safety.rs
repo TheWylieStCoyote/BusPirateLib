@@ -71,6 +71,16 @@ pub fn looks_floating(responded: usize) -> bool {
 pub const UART_NEEDS_SUPPLY: &str =
     "the supply is off, so receive will see nothing: the IO buffers are unpowered";
 
+/// What to tell someone whose 1-Wire results look impossible.
+///
+/// 1-Wire is open drain: the bus idles high through a pull-up and devices
+/// signal by pulling it down. With no pull-up the line never rises, so a reset
+/// always reads a presence pulse and reports a device that is not there.
+/// Measured on a bare bus: supply on and pull-ups off "succeeds", pull-ups on
+/// correctly reports nothing. Enable the pull-ups before believing anything.
+pub const ONEWIRE_NEEDS_PULLUP: &str =
+    "pull-ups are off, so a bare 1-Wire bus reports a device that is not there";
+
 #[cfg(test)]
 mod tests {
     use super::*;

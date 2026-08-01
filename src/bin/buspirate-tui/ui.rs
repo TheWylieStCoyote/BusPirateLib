@@ -22,6 +22,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Panel::Pins => draw_pins(frame, body, app),
         Panel::I2c => draw_i2c(frame, body, app),
         Panel::Spi => draw_spi(frame, body, app),
+        Panel::OneWire => draw_onewire(frame, body, app),
         Panel::Uart => draw_uart(frame, body, app),
         Panel::Log => draw_log(frame, body, app),
     }
@@ -381,6 +382,105 @@ fn draw_spi(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(dim(help)), help_area);
 }
 
+fn draw_onewire(frame: &mut Frame, area: Rect, app: &App) {
+    // The pull-up warning matters more here than anywhere: without it the bus
+    // does not report "no device", it reports a device that is not there.
+    let warn = u16::from(app.onewire.connected && !app.pullups_on());
+    let [history_area, warn_area, input_area, help_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(warn),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let title = format!(
+        " 1-Wire on IO0  read {} bytes{} ",
+        app.onewire.read_length,
+        if app.onewire.connected {
+            ""
+        } else {
+            "  (not connected)"
+        }
+    );
+
+    let rows = history_area.height.saturating_sub(2) as usize;
+    let lines: Vec<TLine> = app
+        .onewire
+        .history
+        .iter()
+        .rev()
+        .take(rows)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let (prefix, colour) = if line.sent {
+                ("> ", Color::Cyan)
+            } else {
+                ("< ", Color::Green)
+            };
+            TLine::from(Span::styled(
+                format!("{prefix}{}", line.text),
+                Style::default().fg(colour),
+            ))
+        })
+        .collect();
+
+    let body = if lines.is_empty() {
+        vec![
+            TLine::from(dim("^R reset and report presence.  ^O read the ROM code.")),
+            TLine::from(dim(
+                "Or type hex and press enter to reset, write, then read.",
+            )),
+            TLine::from(""),
+            // Worth saying up front: someone will look for a scan key.
+            TLine::from(dim(
+                "There is no device search. The firmware implements the ROM",
+            )),
+            TLine::from(dim(
+                "search, but only as a terminal command — BPIO2 offers whole",
+            )),
+            TLine::from(dim(
+                "bytes, and the search needs bit-level control. So one device",
+            )),
+            TLine::from(dim("at a time, or SKIP ROM to address them all at once.")),
+        ]
+    } else {
+        lines
+    };
+
+    frame.render_widget(
+        Paragraph::new(body)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(Wrap { trim: false }),
+        history_area,
+    );
+
+    if warn == 1 {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                format!(" ! {}", safety::ONEWIRE_NEEDS_PULLUP),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
+            warn_area,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(format!("{}_", app.onewire.input))
+            .block(Block::default().borders(Borders::ALL).title(" send (hex) ")),
+        input_area,
+    );
+
+    let help = if app.onewire.connected {
+        "enter transfer   ^R reset   ^O read rom   ^K skip rom   ^N read len   ^L clear"
+    } else {
+        "press enter to connect   tab panel   ^C quit"
+    };
+    frame.render_widget(Paragraph::new(dim(help)), help_area);
+}
+
 fn draw_uart(frame: &mut Frame, area: Rect, app: &App) {
     let warn = if app.uart.connected && !app.supply_on() {
         1
@@ -521,10 +621,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 
     // Ahead of `error`: a complaint about what was just typed is more use than
     // a device error the user has probably already seen.
-    if let Some(usage) = &app.usage {
+    if let Some(alert) = &app.alert {
         frame.render_widget(
             Paragraph::new(TLine::from(Span::styled(
-                format!(" {usage}"),
+                format!(" {alert}"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ))),
             area,

@@ -54,16 +54,38 @@ impl<'a> OneWire<'a> {
         Ok(Self { bp })
     }
 
-    /// Issue a reset pulse.
+    /// Issue a reset pulse, failing if nothing answers.
     ///
-    /// Note this does **not** tell you whether anything is on the bus: the
-    /// firmware returns success even with nothing attached, so the presence
-    /// pulse is not surfaced through BPIO2. Verified on a Bus Pirate 6 with a
-    /// bare bus. To detect a device, use [`OneWire::read_rom`], which validates
-    /// the ROM code's CRC and so fails on an empty bus.
+    /// **The pull-ups must be on**, or this is meaningless. 1-Wire is open
+    /// drain: the bus idles high through a pull-up and devices answer by
+    /// pulling it down, so with no pull-up the line never rises and the reset
+    /// always reads a presence pulse. An earlier version of this documentation
+    /// claimed BPIO2 did not surface presence at all — that conclusion came
+    /// from testing a bare bus with the pull-ups off, which can only ever
+    /// report a device.
+    ///
+    /// With them on, the firmware does report absence: `onewire_reset` returns
+    /// no-detect and the handler fails the request.
+    ///
+    /// See [`OneWire::presence`] for the same thing as a `bool`.
     pub fn reset(&mut self) -> Result<()> {
-        self.bp.onewire_exchange(true, &[], 0)?;
+        self.bp.onewire_exchange(true, &[], 0).map_err(no_device)?;
         Ok(())
+    }
+
+    /// Reset the bus and report whether anything answered.
+    ///
+    /// The same operation as [`OneWire::reset`], with "nothing there" returned
+    /// rather than raised — which is usually what a caller probing a bus wants.
+    /// Requires the pull-ups; see [`OneWire::reset`].
+    pub fn presence(&mut self) -> Result<bool> {
+        match self.bp.onewire_exchange(true, &[], 0) {
+            Ok(_) => Ok(true),
+            // The firmware's one failure path in 1-Wire mode is the reset
+            // finding no device, so this generic string can only mean that.
+            Err(Error::Device(message)) if message == "Protocol request failed" => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Write bytes without a preceding reset.
@@ -80,7 +102,10 @@ impl<'a> OneWire<'a> {
 
     /// Reset, write `write`, then read into `read` — one whole transaction.
     pub fn transfer(&mut self, write: &[u8], read: &mut [u8]) -> Result<()> {
-        let data = self.bp.onewire_exchange(true, write, read.len())?;
+        let data = self
+            .bp
+            .onewire_exchange(true, write, read.len())
+            .map_err(no_device)?;
         fill(read, data)
     }
 
@@ -91,6 +116,7 @@ impl<'a> OneWire<'a> {
     pub fn skip_rom(&mut self) -> Result<()> {
         self.bp
             .onewire_exchange(true, &[rom_command::SKIP], 0)
+            .map_err(no_device)
             .map(|_| ())
     }
 
@@ -118,6 +144,23 @@ impl<'a> OneWire<'a> {
         frame[0] = rom_command::MATCH;
         frame[1..].copy_from_slice(rom);
         self.bp.onewire_exchange(true, &frame, 0).map(|_| ())
+    }
+}
+
+/// Translate the firmware's one generic failure string.
+///
+/// In 1-Wire mode `bpio_hw1wire_transaction` has a single error path — the
+/// reset finding no device — so "Protocol request failed" can only ever mean
+/// that. Passing it through unchanged makes an empty bus look like a protocol
+/// fault, and sends people looking in the wrong place.
+fn no_device(error: Error) -> Error {
+    match error {
+        Error::Device(message) if message == "Protocol request failed" => Error::Device(
+            "no device answered the 1-Wire reset. If the bus is not empty, check the \
+             pull-ups — without them the line never idles high and a reset cannot work"
+                .to_string(),
+        ),
+        other => other,
     }
 }
 

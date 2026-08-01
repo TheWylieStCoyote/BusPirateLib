@@ -74,6 +74,12 @@ impl Command {
                     format!("spi write {} bytes, read {read_length}", write.len())
                 }
             }
+            Command::OneWireEnter => "enter 1-Wire".to_string(),
+            Command::OneWirePresence => "1-wire reset".to_string(),
+            Command::OneWireReadRom => "1-wire read rom".to_string(),
+            Command::OneWireTransfer { write, read_length } => {
+                format!("1-wire write {} bytes, read {read_length}", write.len())
+            }
             Command::UartEnter { baud } => format!("enter UART at {baud} baud"),
             Command::UartWrite(bytes) => format!("uart transmit {} bytes", bytes.len()),
         }
@@ -109,6 +115,17 @@ pub enum Command {
         read_length: usize,
         duplex: bool,
     },
+    /// Enter 1-Wire mode and stay there.
+    OneWireEnter,
+    /// Reset the bus and report whether anything answered.
+    OneWirePresence,
+    /// Reset, then READ ROM. Single device only; the CRC is checked.
+    OneWireReadRom,
+    /// Reset, write bytes, then read.
+    OneWireTransfer {
+        write: Vec<u8>,
+        read_length: usize,
+    },
     /// Enter UART mode and stay there, so later writes cost one round trip.
     UartEnter {
         baud: u32,
@@ -118,13 +135,19 @@ pub enum Command {
 
 pub enum Event {
     Snapshot(Box<Snapshot>),
-    /// A request failed. The thread keeps going; one bad poll is not fatal.
+    /// A poll failed. The thread keeps going; one bad poll is not fatal, and
+    /// the next good one clears it.
     Failed(String),
+    /// A command the user asked for failed. Distinct from `Failed` because it
+    /// must not be wiped by the next successful poll 200 ms later.
+    CommandFailed(String),
     /// Something worth telling the user that is not an error.
     Note(String),
     ScanResult(Vec<u8>),
     /// Bytes returned by an SPI transaction.
     SpiResult(Vec<u8>),
+    /// A line for the 1-Wire panel.
+    OneWireResult(String),
     /// Bytes that arrived on UART RX without being asked for.
     UartRx(Vec<u8>),
     /// A long operation started or finished, so the UI can say it is busy.
@@ -208,6 +231,21 @@ impl Drop for Device {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// The 1-Wire family code, the first ROM byte. Only the parts someone is
+/// likely to have on a bench; anything else is reported as its number.
+fn family_name(family: u8) -> &'static str {
+    match family {
+        0x01 => "DS1990A serial number",
+        0x10 => "DS18S20 thermometer",
+        0x28 => "DS18B20 thermometer",
+        0x22 => "DS1822 thermometer",
+        0x26 => "DS2438 battery monitor",
+        0x2d => "DS2431 EEPROM",
+        0x3a => "DS2413 dual switch",
+        _ => "unknown",
     }
 }
 
@@ -301,7 +339,7 @@ impl Worker {
                 milliamps,
             } => {
                 if let Err(message) = safety::check_supply_mv(millivolts) {
-                    let _ = self.events.send(Event::Failed(message));
+                    let _ = self.events.send(Event::CommandFailed(message));
                     return;
                 }
                 self.remember_supply();
@@ -367,6 +405,65 @@ impl Worker {
                 }
             }
 
+            Command::OneWireEnter => {
+                self.uart_active = false;
+                self.bp.onewire().map(|_| ())
+            }
+
+            Command::OneWirePresence => match self.bp.onewire().and_then(|mut w| w.presence()) {
+                Ok(present) => {
+                    let _ = self.events.send(Event::OneWireResult(
+                        if present {
+                            "a device answered the reset"
+                        } else {
+                            "nothing answered the reset"
+                        }
+                        .to_string(),
+                    ));
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+
+            Command::OneWireReadRom => match self.bp.onewire().and_then(|mut w| w.read_rom()) {
+                Ok(rom) => {
+                    let hex = rom
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    // The family code is the first byte and identifies the part
+                    // type, which is the one thing worth decoding here.
+                    let _ = self.events.send(Event::OneWireResult(format!(
+                        "{hex}   (family {:02x}: {})",
+                        rom[0],
+                        family_name(rom[0])
+                    )));
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+
+            Command::OneWireTransfer { write, read_length } => {
+                let mut buf = vec![0u8; read_length];
+                match self
+                    .bp
+                    .onewire()
+                    .and_then(|mut w| w.transfer(&write, &mut buf))
+                {
+                    Ok(()) => {
+                        let hex = buf
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = self.events.send(Event::OneWireResult(hex));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
             Command::UartEnter { baud } => {
                 let config = UartConfig {
                     baud,
@@ -391,7 +488,7 @@ impl Worker {
 
         if let Err(e) = result {
             log::warn!("request failed: {e}");
-            let _ = self.events.send(Event::Failed(e.to_string()));
+            let _ = self.events.send(Event::CommandFailed(e.to_string()));
         }
     }
 

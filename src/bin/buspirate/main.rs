@@ -321,10 +321,10 @@ enum UartCmd {
 
 #[derive(Subcommand)]
 enum OneWireCmd {
-    /// Issue a reset pulse.
+    /// Reset the bus and report whether anything answered.
     ///
-    /// This does not detect a device: the firmware succeeds on a bare bus.
-    /// Use `read-rom`, which validates the ROM CRC.
+    /// Needs `pullups on`: 1-Wire idles high through a pull-up, so without one
+    /// the line never rises and a bare bus always reports a device.
     Reset,
     /// Read the 64-bit ROM code. Single device only; the CRC is checked.
     ReadRom,
@@ -896,11 +896,18 @@ mod commands {
     pub fn onewire(bp: &mut BusPirate, out: &Output, cmd: &OneWireCmd) -> Result<(), CliError> {
         match cmd {
             OneWireCmd::Reset => {
-                bp.onewire()?.reset()?;
-                out.note(
-                    "reset sent. Note this does not prove a device is present — \
-                     the firmware succeeds on a bare bus. Use read-rom.",
-                );
+                // Checked first: without pull-ups the answer is always "yes"
+                // and reporting that as a detection would be a lie.
+                let pullups = bp.status()?.pullup_enabled;
+                let present = bp.onewire()?.presence()?;
+                if !pullups {
+                    out.warn(buspiratelib::safety::ONEWIRE_NEEDS_PULLUP);
+                }
+                out.note(if present {
+                    "a device answered the reset"
+                } else {
+                    "nothing answered the reset"
+                });
                 Ok(())
             }
             OneWireCmd::ReadRom => {

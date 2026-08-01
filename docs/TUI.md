@@ -142,15 +142,16 @@ one copy rather than drifting, and so they can be tested without hardware.
 
 ## Keys
 
-Global: `tab` next panel, `^C` quit. `1`-`5` and `q` also work everywhere
-*except* the UART and SPI panels, which take printable keys for their input
-lines — `tab` is the escape hatch that always works, which is why the footer
+Global: `tab` next panel, `^C` quit. `1`-`6` and `q` also work everywhere
+*except* the UART, SPI and 1-Wire panels, which take printable keys for their
+input lines — `tab` is the escape hatch that always works, which is why the footer
 says so.
 
 | Panel | Keys |
 | --- | --- |
 | Pins | up/down select, `h` high, `l` low, `i` release to input, `p` supply on (prompts for mV), `o` supply off, `u` pull-ups |
 | I2C | `s` scan, `P` scan with supply and pull-ups |
+| 1-Wire | `enter` connect, `^R` reset and report presence, `^O` read ROM, `^K` skip ROM, `^N` read length, or type hex to reset-write-read |
 | SPI | `enter` connect, then type hex and `enter` to transfer; `^D` duplex/write-then-read, `^R` read length, `^M` mode, `^S` speed, `^J` JEDEC probe, `^L` clear |
 | UART | `enter` connect, then type and `enter` to send; `^H` hex/text, `^B` baud, `^L` clear |
 | Log | none; `-v` adds request detail, `-vv` full frame dumps |
@@ -162,6 +163,10 @@ says so.
 3. ✅ I2C panel: the scan grid and the floating-bus warning.
 4. ✅ The UART terminal.
 5. ✅ Log panel.
+7. ✅ 1-Wire panel — reset with real presence reporting, READ ROM with the
+   family code decoded, SKIP ROM, and a transfer console. No device search:
+   BPIO2 cannot express one, so the empty panel says so rather than leaving
+   someone hunting for a scan key.
 6. ✅ SPI panel — a transfer console, since SPI has nothing to discover: no
    address space to sweep and no unsolicited data. `^J` sends `9f`, the JEDEC
    ID command that nearly every SPI flash part answers, and the manufacturer

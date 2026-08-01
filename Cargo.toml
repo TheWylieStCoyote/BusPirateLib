@@ -35,6 +35,10 @@ clap = { version = "4.6", features = ["derive", "env"], optional = true }
 clap_complete = { version = "4.6", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 serde_json = { version = "1", optional = true }
+# CLI only, and already in the tree under serialport. Used for two things the
+# Rust runtime does not expose: restoring the default SIGPIPE disposition so the
+# tool can be piped, and catching SIGINT so tidy-up runs before exit.
+libc = { version = "0.2", optional = true }
 
 [features]
 # Python bindings, built by maturin. Off by default so the plain Rust build
@@ -42,7 +46,7 @@ serde_json = { version = "1", optional = true }
 python = ["dep:pyo3", "pyo3/extension-module"]
 # The `buspirate` command-line tool. Optional so library users do not pull in
 # clap; install with `cargo install buspiratelib --features cli`.
-cli = ["dep:clap", "dep:clap_complete", "dep:clap_mangen", "dep:serde_json"]
+cli = ["dep:clap", "dep:clap_complete", "dep:clap_mangen", "dep:serde_json", "dep:libc"]
 
 [dev-dependencies]
 # So examples can surface the crate's logs via RUST_LOG.

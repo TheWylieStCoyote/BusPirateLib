@@ -86,6 +86,7 @@ dependencies = [
  "embedded-io",
  "env_logger",
  "flatbuffers",
+ "libc",
  "log",
  "pyo3",
  "serde_json",

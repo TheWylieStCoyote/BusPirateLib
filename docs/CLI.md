@@ -33,7 +33,7 @@ Installed with `cargo install buspiratelib --features cli`.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `-p, --port <PATH>` | auto-discover | Falls back to `find()`; errors listing candidates if several are attached |
-| `-t, --timeout <MS>` | 1000 | Raised automatically for commands that need it |
+| `-t, --timeout <MS>` | 1000 | Raised automatically by `uart read`, which needs a second per byte |
 | `-v, -vv` | off | Maps to the `log` levels already in the crate: `-v` is debug, `-vv` is trace with full frame dumps |
 | `--json` | off | Machine-readable output for scripting |
 
@@ -113,8 +113,31 @@ printing 112 device addresses, the CLI says the bus looks unpowered and suggests
 `power on` and `pullups on`. This is the single most misleading result the
 hardware produces.
 
-`uart monitor` drains unsolicited receive data and prints it as it arrives, with
-`--hex` for non-text.
+`uart monitor` **listens passively** — after entering UART mode it sends
+nothing at all — and prints received data as it arrives, with `--hex` for
+non-text.
+
+That is not a stylistic choice. The firmware offers no non-blocking read and no
+way to ask how many bytes are buffered: `bytes_read: N` blocks until all N
+arrive, one second per byte. The first implementation polled with one-byte
+reads and did not work — requests piled up faster than the device answered them,
+and it replied `Protocol request failed`. Worse, the firmware emits unsolicited
+data only while no request is outstanding:
+
+```c
+// Check for async data if no request is pending
+if (!tud_cdc_n_available(CDC_INTF)) { ... bpio_check_async_data(B, buf); }
+```
+
+so polling suppressed exactly the data it was trying to collect. `--poll` sets
+the listen window and affects only how quickly Ctrl-C and `--seconds` are
+noticed.
+
+`uart read` raises the timeout to a second per byte before asking, because a
+host timeout shorter than the device's does not merely fail — it leaves the
+stream offset, since the device is still blocked when the next request arrives.
+It also translates the firmware's generic `Protocol request failed`, which in
+UART mode can only ever mean the RX timeout expired.
 
 ### Pins and analog
 
@@ -172,7 +195,14 @@ Errors go to stderr as JSON too when `--json` is set, so a script never has to
 parse prose.
 
 **Exit codes**: `0` success, `1` device or protocol error, `2` usage error,
-`3` no device found. Distinguishing 3 matters for scripts that poll for hardware.
+`3` no device found, `130` interrupted. Distinguishing 3 matters for scripts
+that poll for hardware. 130 is the shell's `128 + SIGINT`: since Ctrl-C is now
+caught rather than fatal, returning 0 would make `while buspirate adc --watch;
+do ...; done` impossible to interrupt.
+
+**Pipes** behave. The default SIGPIPE disposition is restored at startup, which
+Rust otherwise ignores, so `buspirate completions bash | head` exits quietly
+instead of panicking with "failed printing to stdout".
 
 ## Safety rules the CLI enforces
 
@@ -182,13 +212,27 @@ development:
 1. `power on 0` is refused — the firmware silently gives ~3.3 V.
 2. `i2c scan` returning all 112 addresses is reported as "bus looks unpowered",
    not as 112 devices.
-3. `i2c scan --power` restores the previous supply and pull-up state afterwards,
-   including when the scan fails, so an error cannot leave the rail live.
+3. `i2c scan --power` restores the previous supply and pull-up state
+   afterwards — on success, on device error, and on Ctrl-C.
 
-   **Not on Ctrl-C.** There is no signal handler, so interrupting a `--power`
-   scan leaves the supply enabled. That is a real gap rather than a decision;
-   it needs a handler, and the spec previously claimed otherwise.
-4. `--json` never mixes prose into stdout.
+   Ctrl-C is caught rather than fatal, so the tidy-up runs before the process
+   leaves. Getting this right took two corrections that only hardware could
+   have surfaced. The state to restore is now recorded *before* anything is
+   switched on, and everything between is wrapped in a closure so no `?` can
+   return past the restore; the first version recorded it after enabling the
+   pull-ups, so an interrupt in between left the rail live at 3.3 V. And
+   because a signal aborts a blocked serial read with EINTR rather than
+   unwinding, an interrupt was being reported as `io error: Interrupted system
+   call` with exit 1 until that was mapped to the interrupt exit.
+
+   Verified by interrupting a real scan at thirteen points across the powered
+   window and reading the supply state back each time.
+
+   A **second** Ctrl-C exits immediately without restoring, on the grounds that
+   a tool you cannot quit is worse than one that leaves the rail on.
+4. `uart read` raises the response timeout to match the firmware's one second
+   per byte, so a short host timeout cannot desynchronise the stream.
+5. `--json` never mixes prose into stdout.
 
 ## Explicit non-goals for v1
 
@@ -206,7 +250,15 @@ development:
 4. ✅ `adc --watch`, `pins watch`, `uart monitor`.
 5. ✅ Shell completions via `clap_complete`, and a man page via `clap_mangen`.
 
-Remaining: `logic` capture, which waits on `feat/sump_logic`.
+Remaining: `logic` capture, which waits on `feat/sump_logic`; colour output and
+`--no-color`; and the `pins watch` aliasing warning.
+
+Not verified against hardware: that `uart monitor` actually *displays* received
+bytes. It is confirmed to listen without desynchronising, to honour `--seconds`
+and Ctrl-C, and the firmware's async push is confirmed present in the running
+build (`d821f13`) despite the device advertising BPIO 2.0 — but with nothing
+wired to IO5 no byte has ever arrived to be printed. A jumper from IO4 to IO5
+and a `uart write` would settle it.
 
 ## A rule that had to be learned twice
 

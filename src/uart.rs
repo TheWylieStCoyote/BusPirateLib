@@ -11,6 +11,7 @@
 //! [`Uart::read_async`].
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::bpio_generated::bpio::ModeConfigurationT;
 use crate::device::BusPirate;
@@ -144,11 +145,22 @@ impl<'a> Uart<'a> {
 
     /// Receive exactly `buf.len()` bytes.
     ///
-    /// The device answers when it has that many, so with a quiet line this
-    /// blocks until the response timeout expires and returns
-    /// [`Error::Timeout`]. Raise it with [`BusPirate::set_timeout`] when
-    /// waiting on a slow talker, or prefer [`Uart::read_async`], which returns
-    /// whatever has already arrived without waiting.
+    /// **Set the timeout to at least one second per byte first.** The firmware
+    /// waits up to 1 s for *each* byte, resetting that clock every time one
+    /// arrives, so a 16-byte read can legitimately take 16 s. A host timeout
+    /// shorter than the device's leaves the stream offset rather than merely
+    /// failing: the device is still blocked when the next request is sent, and
+    /// the firmware's reader drains several queued requests in one go and
+    /// answers only the first, discarding the rest unanswered. Symptom is a run
+    /// of timeouts followed by `Protocol request failed`.
+    ///
+    /// Note also that a device-side timeout **discards the bytes it already
+    /// collected** (`data_read_truncate(B, 0)`). They are gone from the UART
+    /// FIFO, not merely delayed.
+    ///
+    /// For a line whose traffic you do not control, use [`Uart::monitor`]
+    /// instead; this call is for request/response protocols where the reply
+    /// length is known.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<()> {
         let data = self.bp.uart_exchange(&[], buf.len())?;
         fill(buf, data)
@@ -160,12 +172,29 @@ impl<'a> Uart<'a> {
         fill(read, data)
     }
 
+    /// Listen for unsolicited receive data for up to `timeout`, sending
+    /// nothing. Returns an empty vector if the line stayed quiet.
+    ///
+    /// **This is the only workable way to monitor a UART**, and the reason is
+    /// the firmware's, not this crate's. There is no non-blocking read and no
+    /// way to ask how many bytes are buffered: `bytes_read: N` blocks until all
+    /// N arrive. Polling with small reads therefore does not work — see
+    /// [`Uart::read`] for what it costs — and worse, it suppresses the async
+    /// push, which the firmware performs only while no request is outstanding.
+    ///
+    /// Call this in a loop and send nothing else.
+    pub fn monitor(&mut self, timeout: Duration) -> Result<Vec<Vec<u8>>> {
+        self.bp.poll_async(timeout)
+    }
+
     /// Take any unsolicited received data that has arrived so far, oldest
     /// first, without waiting.
     ///
     /// These are the `is_async` frames the device pushes when bytes land on RX.
-    /// They accumulate as a side effect of other requests, so poll this
-    /// alongside whatever else you are doing.
+    /// They accumulate only as a side effect of *other* requests, so a loop
+    /// that calls nothing but this can never see anything. Use it to pick up
+    /// what arrived alongside traffic you were sending anyway; to monitor a
+    /// line, use [`Uart::monitor`], which waits.
     pub fn read_async(&mut self) -> Vec<Vec<u8>> {
         self.bp.take_async_data()
     }

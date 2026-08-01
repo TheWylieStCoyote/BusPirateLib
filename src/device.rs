@@ -239,6 +239,11 @@ impl BusPirate {
         self.transport.set_timeout(timeout)
     }
 
+    /// The current response timeout, so callers can raise it and put it back.
+    pub fn timeout(&self) -> Duration {
+        self.transport.timeout()
+    }
+
     /// Full device status: versions, current mode, PSU, pull-ups, pin state.
     pub fn status(&mut self) -> Result<Status> {
         let raw = self.status_raw()?;
@@ -605,6 +610,60 @@ impl BusPirate {
     /// True if any unsolicited data is waiting.
     pub fn has_async_data(&self) -> bool {
         !self.async_data.is_empty()
+    }
+
+    /// Listen for unsolicited frames for up to `timeout`, **sending nothing**.
+    ///
+    /// This is the only correct way to monitor a stream, and the "sending
+    /// nothing" is the whole point. The firmware emits async frames from
+    /// `bpio_check_async_data`, which it runs only when the host has no request
+    /// outstanding:
+    ///
+    /// ```text
+    /// // Check for async data if no request is pending
+    /// if (!tud_cdc_n_available(CDC_INTF)) { ... bpio_check_async_data(B, buf); }
+    /// ```
+    ///
+    /// So polling with read requests actively *suppresses* the very data it is
+    /// trying to collect. Call this instead, in a loop, and send nothing else.
+    ///
+    /// Returns an empty vector when nothing arrived; that is the ordinary case
+    /// for a quiet line, not an error. Any solicited reply that turns up (a
+    /// late answer to a request that already timed out) is discarded, since by
+    /// definition nobody is waiting for it.
+    ///
+    /// Verified present in firmware `d821f13`, which reports itself as BPIO 2.0
+    /// even though `is_async` is documented as a 2.2 addition — so do not gate
+    /// use of this on the reported version.
+    pub fn poll_async(&mut self, timeout: Duration) -> Result<Vec<Vec<u8>>> {
+        let previous = self.transport.timeout();
+        self.transport.set_timeout(timeout)?;
+        let result = self.transport.recv();
+        // Put the caller's timeout back before anything can return early.
+        self.transport.set_timeout(previous)?;
+
+        let frame = match result {
+            Ok(frame) => frame,
+            // Nothing arrived in the window. Expected, not a failure.
+            Err(Error::Timeout) => return Ok(self.take_async_data()),
+            Err(e) => return Err(e),
+        };
+
+        let parsed = root_as_response_packet(&frame)?.unpack();
+        check(parsed.error.as_deref())?;
+        match parsed.contents {
+            ResponsePacketContentsT::DataResponse(r) if r.is_async => {
+                let data = r.data_read.unwrap_or_default();
+                log::debug!("received {} bytes of unsolicited data", data.len());
+                self.async_data.push(data);
+            }
+            other => log::warn!(
+                "discarding an unexpected {} while listening — probably a late \
+                 reply to an abandoned request",
+                response_kind_name(&other)
+            ),
+        }
+        Ok(self.take_async_data())
     }
 
     fn exchange(

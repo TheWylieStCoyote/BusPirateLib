@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 
 mod hex;
 mod output;
+mod signal;
 use output::Output;
 
 /// Exit codes. Scripts polling for hardware care about the difference between
@@ -20,6 +21,10 @@ mod exit {
     pub const DEVICE_ERROR: u8 = 1;
     pub const USAGE: u8 = 2;
     pub const NO_DEVICE: u8 = 3;
+    /// 128 + SIGINT, the shell convention. Since the tool now catches Ctrl-C
+    /// rather than dying from it, a zero here would make `while buspirate adc
+    /// --watch; do ...; done` impossible to interrupt.
+    pub const INTERRUPTED: u8 = 130;
 }
 
 /// Separates "you asked for something invalid" from "the device said no", so
@@ -27,6 +32,9 @@ mod exit {
 enum CliError {
     Device(Error),
     Usage(String),
+    /// Ctrl-C. Carries no message: the user knows what they pressed, and for
+    /// the watch commands this is the ordinary way to finish.
+    Interrupted,
 }
 
 impl From<Error> for CliError {
@@ -38,6 +46,7 @@ impl From<Error> for CliError {
 impl CliError {
     fn code(&self) -> u8 {
         match self {
+            CliError::Interrupted => exit::INTERRUPTED,
             CliError::Usage(_) => exit::USAGE,
             // Nothing to talk to is an environment problem, and scripts that
             // poll for hardware need to tell it apart from a device refusal.
@@ -48,10 +57,12 @@ impl CliError {
         }
     }
 
-    fn message(&self) -> String {
+    /// `None` where there is nothing useful to say, so main prints nothing.
+    fn message(&self) -> Option<String> {
         match self {
-            CliError::Usage(m) => m.clone(),
-            CliError::Device(e) => e.to_string(),
+            CliError::Interrupted => None,
+            CliError::Usage(m) => Some(m.clone()),
+            CliError::Device(e) => Some(e.to_string()),
         }
     }
 }
@@ -291,6 +302,10 @@ enum UartCmd {
     /// Receive exactly `count` bytes.
     Read { count: usize },
     /// Print received data as it arrives, until interrupted.
+    ///
+    /// Listens passively: after entering UART mode it sends nothing, because
+    /// the firmware emits received data on its own only while no request is
+    /// outstanding. Polling it would suppress the very data being monitored.
     Monitor {
         /// Show bytes as hex rather than text.
         #[arg(long)]
@@ -298,6 +313,10 @@ enum UartCmd {
         /// Seconds to listen; omit to run until interrupted.
         #[arg(long)]
         seconds: Option<f64>,
+        /// Milliseconds to wait in each listen window. Only affects how
+        /// quickly the command notices Ctrl-C or --seconds.
+        #[arg(long, default_value_t = 250)]
+        poll: u64,
     },
 }
 
@@ -321,6 +340,10 @@ enum OneWireCmd {
 }
 
 fn main() -> ExitCode {
+    // Before anything writes to stdout: this restores the default SIGPIPE
+    // disposition, without which `buspirate completions bash | head` panics.
+    signal::install();
+
     let cli = Cli::parse();
     init_logging(cli.verbose);
     let out = Output::new(cli.json);
@@ -328,7 +351,18 @@ fn main() -> ExitCode {
     match run(&cli, &out) {
         Ok(()) => ExitCode::from(exit::OK),
         Err(e) => {
-            out.error(&e.message());
+            // A signal delivered while blocked in a serial read aborts that
+            // read with EINTR rather than unwinding, so without this an
+            // interrupted `status` reports "io error: Interrupted system call"
+            // and exit 1. Verified against a pty that never answers.
+            let e = if signal::interrupted() {
+                CliError::Interrupted
+            } else {
+                e
+            };
+            if let Some(message) = e.message() {
+                out.error(&message);
+            }
             ExitCode::from(e.code())
         }
     }
@@ -463,6 +497,15 @@ fn validate(command: &Command) -> Result<(), CliError> {
         Command::Uart { cmd, .. } => {
             if let UartCmd::Write { data, hex: true } = cmd {
                 hex::parse_bytes(data).map_err(CliError::Usage)?;
+            }
+            // A zero window would spin without ever giving the device a
+            // chance to speak.
+            if let UartCmd::Monitor { poll: 0, .. } = cmd {
+                return Err(CliError::Usage(
+                    "--poll must be at least 1 ms; a zero listen window never waits \
+                     long enough to receive anything."
+                        .to_string(),
+                ));
             }
             Ok(())
         }
@@ -617,6 +660,9 @@ mod commands {
                 let started = Instant::now();
 
                 loop {
+                    if crate::signal::interrupted() {
+                        return Err(CliError::Interrupted);
+                    }
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Ok(());
                     }
@@ -635,13 +681,15 @@ mod commands {
         out: &Output,
         watch: bool,
         interval_ms: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<(), CliError> {
         loop {
             out.adc(&bp.io().adc_mv()?);
             if !watch {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(interval_ms));
+            if !crate::signal::sleep(Duration::from_millis(interval_ms)) {
+                return Err(CliError::Interrupted);
+            }
         }
     }
 
@@ -657,28 +705,52 @@ mod commands {
 
         match cmd {
             I2cCmd::Scan { power, millivolts } => {
-                let restore = if *power {
-                    let previous = bp.power().measure()?;
-                    bp.power().enable(*millivolts, 300)?;
-                    bp.power().pullups(true)?;
-                    std::thread::sleep(Duration::from_millis(200));
-                    Some(previous)
+                // Recorded before anything is switched on, so the tidy-up below
+                // knows what to go back to no matter where things stop.
+                let previous = if *power {
+                    Some(bp.power().measure()?)
                 } else {
                     None
                 };
 
-                let found = bp.i2c(config).and_then(|mut i2c| i2c.scan());
+                // A closure so that no `?` inside can return past the restore.
+                // The first version enabled the supply, then the pull-ups, and
+                // only then recorded that a restore was needed — so a Ctrl-C
+                // landing in between aborted the read with EINTR and left the
+                // rail live at 3.3 V. That was found by interrupting a real
+                // scan and asking the hardware, not by reading the code.
+                let outcome = (|| -> Result<Option<Vec<u8>>, Error> {
+                    if *power {
+                        bp.power().enable(*millivolts, 300)?;
+                        bp.power().pullups(true)?;
+                        // Result ignored on purpose: the rail is live, so an
+                        // interrupt here must fall through, not return.
+                        crate::signal::sleep(Duration::from_millis(200));
+                    }
+                    if crate::signal::interrupted() {
+                        return Ok(None);
+                    }
+                    bp.i2c(config).and_then(|mut i2c| i2c.scan()).map(Some)
+                })();
 
-                // Put the rail back however the scan went, so an error cannot
-                // leave the supply on.
-                if let Some(previous) = restore
+                // Runs whatever happened above — success, device error, or
+                // interrupt — so none of them can leave the supply on.
+                if let Some(previous) = previous
                     && !previous.enabled
                 {
                     let _ = bp.power().pullups(false);
                     let _ = bp.power().disable();
+                    if crate::signal::interrupted() {
+                        out.note("interrupted — supply and pull-ups restored");
+                    }
                 }
 
-                let found = found?;
+                let found = outcome?;
+                // Interrupted mid-scan: the addresses may be complete, but the
+                // user asked to stop, so report that rather than the results.
+                let Some(found) = found.filter(|_| !crate::signal::interrupted()) else {
+                    return Err(CliError::Interrupted);
+                };
                 let powered = bp.status()?;
                 out.i2c_scan(
                     &found,
@@ -787,22 +859,57 @@ mod commands {
                 Ok(())
             }
             UartCmd::Read { count } => {
+                // The firmware allows a full second per byte, so the global
+                // 1 s default would desync the stream on any read past the
+                // first byte rather than simply failing. Raise it to match,
+                // plus a margin for the round trip.
+                let needed = Duration::from_millis(1000 * *count as u64 + 500);
+                if needed > bp.timeout() {
+                    bp.set_timeout(needed)?;
+                }
                 let mut buf = vec![0u8; *count];
-                bp.uart(config)?.read(&mut buf)?;
-                out.bytes(&buf);
-                Ok(())
+                match bp.uart(config)?.read(&mut buf) {
+                    Ok(()) => {
+                        out.bytes(&buf);
+                        Ok(())
+                    }
+                    // In UART mode this generic string has exactly one cause:
+                    // `bpio_hwuart_transaction` is the only handler that can
+                    // fail, and its only failure is the 1 s per-byte RX
+                    // timeout. Say so, rather than passing on a message that
+                    // sounds like a framing fault.
+                    Err(Error::Device(message)) if message == "Protocol request failed" => {
+                        Err(CliError::Device(Error::Device(format!(
+                            "no data on RX: the device gave up waiting after {count} \
+                             byte(s). Check the baud rate and that something is \
+                             transmitting into IO5."
+                        ))))
+                    }
+                    Err(e) => Err(e.into()),
+                }
             }
-            UartCmd::Monitor { hex, seconds } => {
+            UartCmd::Monitor { hex, seconds, poll } => {
                 let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+                let window = Duration::from_millis(*poll);
                 let mut uart = bp.uart(config)?;
+
+                // Purely passive: this sends nothing after entering the mode.
+                // An earlier version polled with one-byte reads, which does not
+                // work — the firmware blocks a full second per byte, so the
+                // requests piled up and it answered "Protocol request failed" —
+                // and, worse, it emits unsolicited data only while no request
+                // is outstanding, so polling suppressed exactly what it was
+                // trying to collect.
                 loop {
+                    if crate::signal::interrupted() {
+                        return Err(CliError::Interrupted);
+                    }
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Ok(());
                     }
-                    for frame in uart.read_async() {
+                    for frame in uart.monitor(window)? {
                         out.received(&frame, *hex);
                     }
-                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         }

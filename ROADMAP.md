@@ -43,7 +43,7 @@ with BusPirate('/dev/ttyACM2') as bp:
     bp.enter_mode('HiZ')"
 ```
 
-**Published docs and firmware disagree, repeatedly.** Five cases so far, each
+**Published docs and firmware disagree, repeatedly.** Eight cases so far, each
 found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 
 | Finding | Consequence |
@@ -53,6 +53,20 @@ found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 | `QUERY_INPUT` / `QUERY_STATE` accepted but return nothing | any caller times out |
 | `hardware_selftest` is a commented-out stub returning success | a self-test that always passes without testing |
 | `bpio_led_transaction` returns its byte count where the caller expects an error code | successful LED writes report failure |
+| UART `bytes_read: N` blocks for **1 s per byte** (`bpio_uart.c:33`), the clock resetting on each arrival | any host timeout under N seconds desyncs the stream rather than failing cleanly |
+| A UART read timeout **discards bytes already taken from the FIFO** (`data_read_truncate(B, 0)`, `bpio.c:666`) | received data is lost, not delayed |
+| Unsolicited `is_async` push is emitted **only while no request is outstanding** (`bpio.c:790`) | polling to monitor a line suppresses the data it is polling for |
+
+Two further notes on that last group. `Protocol request failed` is a single
+string covering "the mode handler returned non-zero" (`bpio.c:665`); in UART
+mode the handler has exactly one failure path, so there it always means the RX
+timeout expired. And the async push **is present in firmware `d821f13`**, which
+reports itself as BPIO 2.0 even though `is_async` is documented as a 2.2
+addition — so do not gate on the reported version.
+
+Desync is worse than it looks: the firmware's reader does one `tud_cdc_n_read`
+and stops at the first COBS delimiter (`bpio.c:804`), so several queued requests
+are drained together and only the first is answered. The rest vanish unanswered.
 
 **Read the firmware before trusting a schema field.** That has paid off every
 single time.

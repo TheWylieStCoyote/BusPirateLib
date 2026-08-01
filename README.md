@@ -308,6 +308,34 @@ which blocks forever on a Linux `cdc_acm` tty whose peer isn't reading.
 nominate 3 Mbaud, but on Linux that is a non-standard divisor and `open()` can
 block, so this crate uses 115200.
 
+## Command-line tool
+
+```sh
+cargo install --path . --features cli
+```
+
+```sh
+buspirate list                       # discover attached devices
+buspirate status
+buspirate modes                      # which modes this firmware really accepts
+buspirate power on 3300 --ma 300
+buspirate i2c scan --power           # powers the bus, scans, restores
+buspirate i2c xfer 0x50 00 --read 4
+buspirate spi xfer 9f --read 3
+buspirate uart monitor
+buspirate led onboard ff00ff
+buspirate adc --watch
+buspirate completions bash > ~/.local/share/bash-completion/completions/buspirate
+```
+
+Ports are discovered automatically. `-v` surfaces the crate's logging, `-vv`
+adds frame dumps, and `--json` makes every command machine-readable. Exit codes
+distinguish usage errors (2), device errors (1) and no device found (3).
+
+The tool refuses `power on 0`, because the firmware silently substitutes ~3.3 V
+for it, and reports an all-112-address I2C scan as an unpowered bus rather than
+as 112 devices. See [docs/CLI.md](docs/CLI.md).
+
 ## Analog measurement
 
 Every IO pin has its own analog input, so one round trip yields eight

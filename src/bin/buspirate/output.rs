@@ -292,3 +292,123 @@ impl Output {
         );
     }
 }
+
+impl Output {
+    /// Raw bytes, with an ASCII gutter because most reads are register dumps
+    /// and the printable characters are often the point.
+    pub fn bytes(&self, data: &[u8]) {
+        if self.json {
+            self.emit(json!({
+                "bytes": data,
+                "hex": data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+            }));
+            return;
+        }
+        if data.is_empty() {
+            println!("(no data)");
+            return;
+        }
+        for (offset, chunk) in data.chunks(16).enumerate() {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let ascii: String = chunk
+                .iter()
+                .map(|&b| {
+                    if (0x20..0x7f).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            println!("{:04x}  {:<47}  {ascii}", offset * 16, hex.join(" "));
+        }
+    }
+
+    /// Received UART data, which may arrive in fragments.
+    pub fn received(&self, data: &[u8], hex: bool) {
+        if self.json {
+            self.emit(json!({
+                "received": data,
+                "text": String::from_utf8_lossy(data),
+            }));
+            return;
+        }
+        if hex {
+            println!(
+                "{}",
+                data.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        } else {
+            print!("{}", String::from_utf8_lossy(data));
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    pub fn rom(&self, rom: &[u8; 8]) {
+        if self.json {
+            self.emit(json!({
+                "rom": rom,
+                "hex": rom.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""),
+                "family": rom[0],
+            }));
+            return;
+        }
+        println!(
+            "ROM  {}   family 0x{:02x}",
+            rom.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            rom[0]
+        );
+    }
+
+    /// An I2C scan, with the floating-bus case called out.
+    ///
+    /// Every address answering is the single most misleading result this
+    /// hardware produces: with no pull-ups SDA floats and reads as an
+    /// acknowledgement, so a naive tool reports 112 devices.
+    pub fn i2c_scan(&self, found: &[u8], looks_floating: bool, powered: bool, pullups: bool) {
+        if self.json {
+            self.emit(json!({
+                "found": found,
+                "addresses": found.iter().map(|a| format!("0x{a:02x}")).collect::<Vec<_>>(),
+                "looks_unpowered": looks_floating,
+                "supply_enabled": powered,
+                "pullups_enabled": pullups,
+            }));
+            return;
+        }
+
+        if looks_floating {
+            println!(
+                "{} of 112 addresses answered — the bus looks unpowered rather than busy.",
+                found.len()
+            );
+            println!("With no supply or pull-ups, SDA floats and every address reads as an ACK.");
+            if !powered || !pullups {
+                println!(
+                    "\nsupply {}, pull-ups {}. Try:\n  buspirate i2c scan --power",
+                    if powered { "on" } else { "off" },
+                    if pullups { "on" } else { "off" }
+                );
+            }
+            return;
+        }
+
+        if found.is_empty() {
+            println!("no devices responded");
+            if !powered || !pullups {
+                println!("(supply and pull-ups are off; try `buspirate i2c scan --power`)");
+            }
+            return;
+        }
+        for address in found {
+            println!("device at 0x{address:02x}");
+        }
+    }
+}

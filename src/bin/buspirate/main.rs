@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use buspiratelib::{BusPirate, Error};
 use clap::{Parser, Subcommand};
 
+mod hex;
 mod output;
 use output::Output;
 
@@ -112,6 +113,62 @@ enum Command {
     #[command(subcommand)]
     Pins(PinsCmd),
 
+    /// I2C master.
+    I2c {
+        /// Bus speed in Hz.
+        #[arg(long, default_value_t = 400_000, global = false)]
+        speed: u32,
+        #[command(subcommand)]
+        cmd: I2cCmd,
+    },
+
+    /// SPI master.
+    Spi {
+        #[arg(long, default_value_t = 1_000_000)]
+        speed: u32,
+        /// Clock polarity/phase, 0-3.
+        #[arg(long, default_value_t = 0)]
+        mode: u8,
+        #[command(subcommand)]
+        cmd: SpiCmd,
+    },
+
+    /// UART.
+    Uart {
+        #[arg(long, default_value_t = 115_200)]
+        baud: u32,
+        #[command(subcommand)]
+        cmd: UartCmd,
+    },
+
+    /// 1-Wire master.
+    #[command(name = "onewire")]
+    OneWire {
+        #[command(subcommand)]
+        cmd: OneWireCmd,
+    },
+
+    /// Addressable LEDs.
+    Led {
+        /// Chain type: ws2812, apa102, or onboard.
+        #[arg(value_enum)]
+        kind: LedKind,
+        /// One RRGGBB colour per pixel.
+        colours: Vec<String>,
+        /// APA102 brightness, 0-31. Ignored by the other types.
+        #[arg(long, default_value_t = 31)]
+        brightness: u8,
+    },
+
+    /// Emit a shell completion script.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
+    /// Emit a roff man page on stdout.
+    Man,
+
     /// Read the eight analog inputs.
     Adc {
         /// Keep sampling until interrupted.
@@ -173,6 +230,96 @@ enum PinLevel {
     Low,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LedKind {
+    Ws2812,
+    Apa102,
+    Onboard,
+}
+
+#[derive(Subcommand)]
+enum I2cCmd {
+    /// Probe every non-reserved address.
+    ///
+    /// The bus must be powered and pulled up. On a floating bus every address
+    /// appears to acknowledge, which this reports rather than passing off as
+    /// 112 devices.
+    Scan {
+        /// Enable the supply and pull-ups for the scan, restoring them after.
+        #[arg(long)]
+        power: bool,
+        /// Supply voltage to use with --power.
+        #[arg(long, default_value_t = 3300)]
+        millivolts: u32,
+    },
+    /// Write bytes to an address.
+    Write { address: String, bytes: Vec<String> },
+    /// Read bytes from an address.
+    Read { address: String, count: usize },
+    /// Write then read, with a repeated START between.
+    Xfer {
+        address: String,
+        bytes: Vec<String>,
+        #[arg(long)]
+        read: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpiCmd {
+    /// Write bytes with chip select asserted.
+    Write { bytes: Vec<String> },
+    /// Clock out bytes and capture the result.
+    Read { count: usize },
+    /// Write then read within one chip-select transaction.
+    Xfer {
+        bytes: Vec<String>,
+        #[arg(long)]
+        read: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum UartCmd {
+    /// Transmit text, or hex with --hex.
+    Write {
+        data: Vec<String>,
+        /// Treat the argument as hex rather than text.
+        #[arg(long)]
+        hex: bool,
+    },
+    /// Receive exactly `count` bytes.
+    Read { count: usize },
+    /// Print received data as it arrives, until interrupted.
+    Monitor {
+        /// Show bytes as hex rather than text.
+        #[arg(long)]
+        hex: bool,
+        /// Seconds to listen; omit to run until interrupted.
+        #[arg(long)]
+        seconds: Option<f64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OneWireCmd {
+    /// Issue a reset pulse.
+    ///
+    /// This does not detect a device: the firmware succeeds on a bare bus.
+    /// Use `read-rom`, which validates the ROM CRC.
+    Reset,
+    /// Read the 64-bit ROM code. Single device only; the CRC is checked.
+    ReadRom,
+    /// Reset, then SKIP ROM.
+    SkipRom,
+    /// Reset, write bytes, then read.
+    Xfer {
+        bytes: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        read: usize,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose);
@@ -211,6 +358,11 @@ fn init_logging(verbosity: u8) {
 }
 
 fn run(cli: &Cli, out: &Output) -> Result<(), CliError> {
+    // Completions and the man page are pure output; opening a device for them
+    // would make `buspirate completions bash` fail on a machine with no
+    // hardware, which is exactly where it gets run.
+    // (Handled in the match below, which never calls open() for them.)
+
     // Check arguments before opening anything. Otherwise `power on 0` with no
     // device attached reports "no Bus Pirate found", hiding the real mistake —
     // and these rules could not be tested without hardware.
@@ -227,6 +379,23 @@ fn run(cli: &Cli, out: &Output) -> Result<(), CliError> {
         }
         Command::Pins(ref cmd) => commands::pins(&mut open(cli)?, out, cmd)?,
         Command::Adc { watch, interval } => commands::adc(&mut open(cli)?, out, watch, interval)?,
+        Command::I2c { speed, ref cmd } => commands::i2c(&mut open(cli)?, out, speed, cmd)?,
+        Command::Spi {
+            speed,
+            mode,
+            ref cmd,
+        } => commands::spi(&mut open(cli)?, out, speed, mode, cmd)?,
+        Command::Uart { baud, ref cmd } => commands::uart(&mut open(cli)?, out, baud, cmd)?,
+        Command::OneWire { ref cmd } => commands::onewire(&mut open(cli)?, out, cmd)?,
+        Command::Led {
+            kind,
+            ref colours,
+            brightness,
+        } => commands::led(&mut open(cli)?, out, kind, colours, brightness)?,
+        // Pure output — these must work on a machine with no hardware, which
+        // is exactly where completions get generated.
+        Command::Completions { shell } => commands::completions(shell),
+        Command::Man => commands::man()?,
     }
     Ok(())
 }
@@ -261,6 +430,63 @@ fn validate(command: &Command) -> Result<(), CliError> {
         Command::Pins(PinsCmd::Set { pin, .. }) if *pin > 7 => Err(CliError::Usage(format!(
             "pin {pin} is out of range; the Bus Pirate has IO0-IO7"
         ))),
+
+        // Everything below parses user input. Doing it here rather than in the
+        // command bodies means a typo reports the typo, not "no Bus Pirate
+        // found" — and it can be exercised without hardware.
+        Command::I2c { cmd, .. } => match cmd {
+            I2cCmd::Write { address, bytes } | I2cCmd::Xfer { address, bytes, .. } => {
+                hex::parse_address(address).map_err(CliError::Usage)?;
+                hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                Ok(())
+            }
+            I2cCmd::Read { address, .. } => {
+                hex::parse_address(address).map_err(CliError::Usage)?;
+                Ok(())
+            }
+            I2cCmd::Scan { .. } => Ok(()),
+        },
+
+        Command::Spi { mode, cmd, .. } => {
+            if *mode > 3 {
+                return Err(CliError::Usage(format!("SPI mode must be 0-3, got {mode}")));
+            }
+            match cmd {
+                SpiCmd::Write { bytes } | SpiCmd::Xfer { bytes, .. } => {
+                    hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                }
+                SpiCmd::Read { .. } => {}
+            }
+            Ok(())
+        }
+
+        Command::Uart { cmd, .. } => {
+            if let UartCmd::Write { data, hex: true } = cmd {
+                hex::parse_bytes(data).map_err(CliError::Usage)?;
+            }
+            Ok(())
+        }
+
+        Command::OneWire {
+            cmd: OneWireCmd::Xfer { bytes, .. },
+        } => {
+            hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+            Ok(())
+        }
+
+        Command::Led { colours, .. } => {
+            if colours.is_empty() {
+                return Err(CliError::Usage(
+                    "give at least one RRGGBB colour, e.g. `buspirate led onboard ff00ff`"
+                        .to_string(),
+                ));
+            }
+            for colour in colours {
+                hex::parse_rgb(colour).map_err(CliError::Usage)?;
+            }
+            Ok(())
+        }
+
         _ => Ok(()),
     }
 }
@@ -284,7 +510,13 @@ fn open(cli: &Cli) -> Result<BusPirate, Error> {
 mod commands {
     use std::time::{Duration, Instant};
 
-    use super::{CliError, Output, PinLevel, PinsCmd, PowerCmd};
+    use super::{
+        CliError, I2cCmd, LedKind, OneWireCmd, Output, PinLevel, PinsCmd, PowerCmd, SpiCmd, UartCmd,
+    };
+    use buspiratelib::i2c::I2cConfig;
+    use buspiratelib::led::{LedType, Rgb};
+    use buspiratelib::spi::{SpiConfig, SpiMode};
+    use buspiratelib::uart::UartConfig;
     use buspiratelib::{BusPirate, Error};
 
     pub fn list(out: &Output) -> Result<(), Error> {
@@ -411,5 +643,265 @@ mod commands {
             }
             std::thread::sleep(Duration::from_millis(interval_ms));
         }
+    }
+
+    /// Every address answering means the bus is floating, not that 112 devices
+    /// are present. SDA with no pull-up reads as an acknowledgement.
+    const FLOATING_BUS_THRESHOLD: usize = 16;
+
+    pub fn i2c(bp: &mut BusPirate, out: &Output, speed: u32, cmd: &I2cCmd) -> Result<(), CliError> {
+        let config = I2cConfig {
+            speed_hz: speed,
+            clock_stretch: false,
+        };
+
+        match cmd {
+            I2cCmd::Scan { power, millivolts } => {
+                let restore = if *power {
+                    let previous = bp.power().measure()?;
+                    bp.power().enable(*millivolts, 300)?;
+                    bp.power().pullups(true)?;
+                    std::thread::sleep(Duration::from_millis(200));
+                    Some(previous)
+                } else {
+                    None
+                };
+
+                let found = bp.i2c(config).and_then(|mut i2c| i2c.scan());
+
+                // Put the rail back however the scan went, so an error cannot
+                // leave the supply on.
+                if let Some(previous) = restore
+                    && !previous.enabled
+                {
+                    let _ = bp.power().pullups(false);
+                    let _ = bp.power().disable();
+                }
+
+                let found = found?;
+                let powered = bp.status()?;
+                out.i2c_scan(
+                    &found,
+                    found.len() >= FLOATING_BUS_THRESHOLD,
+                    powered.psu.enabled,
+                    powered.pullup_enabled,
+                );
+                Ok(())
+            }
+            I2cCmd::Write { address, bytes } => {
+                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
+                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                bp.i2c(config)?.write(address, &data)?;
+                out.note(&format!("wrote {} bytes to 0x{address:02x}", data.len()));
+                Ok(())
+            }
+            I2cCmd::Read { address, count } => {
+                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
+                let mut buf = vec![0u8; *count];
+                bp.i2c(config)?.read(address, &mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+            I2cCmd::Xfer {
+                address,
+                bytes,
+                read,
+            } => {
+                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
+                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let mut buf = vec![0u8; *read];
+                bp.i2c(config)?.write_read(address, &data, &mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn spi(
+        bp: &mut BusPirate,
+        out: &Output,
+        speed: u32,
+        mode: u8,
+        cmd: &SpiCmd,
+    ) -> Result<(), CliError> {
+        let spi_mode = match mode {
+            0 => SpiMode::Mode0,
+            1 => SpiMode::Mode1,
+            2 => SpiMode::Mode2,
+            3 => SpiMode::Mode3,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "SPI mode must be 0-3, got {other}"
+                )));
+            }
+        };
+        let config = SpiConfig {
+            speed_hz: speed,
+            mode: spi_mode,
+            ..Default::default()
+        };
+
+        match cmd {
+            SpiCmd::Write { bytes } => {
+                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                bp.spi(config)?.write(&data)?;
+                out.note(&format!("wrote {} bytes", data.len()));
+                Ok(())
+            }
+            SpiCmd::Read { count } => {
+                let mut buf = vec![0u8; *count];
+                bp.spi(config)?.read(&mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+            SpiCmd::Xfer { bytes, read } => {
+                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let mut buf = vec![0u8; *read];
+                bp.spi(config)?.write_read(&data, &mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn uart(
+        bp: &mut BusPirate,
+        out: &Output,
+        baud: u32,
+        cmd: &UartCmd,
+    ) -> Result<(), CliError> {
+        let config = UartConfig {
+            baud,
+            ..Default::default()
+        };
+
+        match cmd {
+            UartCmd::Write { data, hex } => {
+                let bytes = if *hex {
+                    crate::hex::parse_bytes(data).map_err(CliError::Usage)?
+                } else {
+                    unescape(&data.join(" ")).into_bytes()
+                };
+                bp.uart(config)?.write(&bytes)?;
+                out.note(&format!("transmitted {} bytes", bytes.len()));
+                Ok(())
+            }
+            UartCmd::Read { count } => {
+                let mut buf = vec![0u8; *count];
+                bp.uart(config)?.read(&mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+            UartCmd::Monitor { hex, seconds } => {
+                let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+                let mut uart = bp.uart(config)?;
+                loop {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Ok(());
+                    }
+                    for frame in uart.read_async() {
+                        out.received(&frame, *hex);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    pub fn onewire(bp: &mut BusPirate, out: &Output, cmd: &OneWireCmd) -> Result<(), CliError> {
+        match cmd {
+            OneWireCmd::Reset => {
+                bp.onewire()?.reset()?;
+                out.note(
+                    "reset sent. Note this does not prove a device is present — \
+                     the firmware succeeds on a bare bus. Use read-rom.",
+                );
+                Ok(())
+            }
+            OneWireCmd::ReadRom => {
+                let rom = bp.onewire()?.read_rom()?;
+                out.rom(&rom);
+                Ok(())
+            }
+            OneWireCmd::SkipRom => {
+                bp.onewire()?.skip_rom()?;
+                out.note("skip-rom sent");
+                Ok(())
+            }
+            OneWireCmd::Xfer { bytes, read } => {
+                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let mut buf = vec![0u8; *read];
+                bp.onewire()?.transfer(&data, &mut buf)?;
+                out.bytes(&buf);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn led(
+        bp: &mut BusPirate,
+        out: &Output,
+        kind: LedKind,
+        colours: &[String],
+        brightness: u8,
+    ) -> Result<(), CliError> {
+        let led_type = match kind {
+            LedKind::Ws2812 => LedType::Ws2812,
+            LedKind::Apa102 => LedType::Apa102,
+            LedKind::Onboard => LedType::Onboard,
+        };
+        if colours.is_empty() {
+            return Err(CliError::Usage(
+                "give at least one RRGGBB colour, e.g. `buspirate led onboard ff00ff`".to_string(),
+            ));
+        }
+
+        let pixels: Result<Vec<Rgb>, String> = colours
+            .iter()
+            .map(|c| crate::hex::parse_rgb(c).map(|(r, g, b)| Rgb::new(r, g, b)))
+            .collect();
+        let pixels = pixels.map_err(CliError::Usage)?;
+
+        bp.led(led_type)?.set_with_brightness(&pixels, brightness)?;
+        out.note(&format!("set {} pixel(s)", pixels.len()));
+        Ok(())
+    }
+
+    pub fn completions(shell: clap_complete::Shell) {
+        let mut command = <super::Cli as clap::CommandFactory>::command();
+        clap_complete::generate(shell, &mut command, "buspirate", &mut std::io::stdout());
+    }
+
+    pub fn man() -> Result<(), CliError> {
+        let command = <super::Cli as clap::CommandFactory>::command();
+        clap_mangen::Man::new(command)
+            .render(&mut std::io::stdout())
+            .map_err(|e| CliError::Usage(format!("could not render the man page: {e}")))
+    }
+
+    /// Turn the escapes people type into bytes. Without this, `uart write
+    /// "hello\r\n"` would transmit a literal backslash and an r.
+    fn unescape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        out
     }
 }

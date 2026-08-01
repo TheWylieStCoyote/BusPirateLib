@@ -63,6 +63,7 @@ pub struct Prompt {
 pub enum PromptKind {
     SupplyMillivolts,
     UartBaud,
+    I2cReadLength,
     SpiReadLength,
     SpiSpeed,
     OneWireReadLength,
@@ -71,6 +72,14 @@ pub enum PromptKind {
 pub struct I2cState {
     /// Addresses that answered the last scan, or `None` before one is run.
     pub found: Option<Vec<u8>>,
+    /// The address transactions act on. 7-bit; the device adds the read/write
+    /// bit itself.
+    pub address: u8,
+    /// Bytes to clock in after the write. The write-then-read shape is what
+    /// nearly every I2C part wants: send a register number, read its value.
+    pub read_length: usize,
+    pub input: String,
+    pub history: VecDeque<Line>,
 }
 
 pub struct SpiState {
@@ -164,7 +173,13 @@ impl App {
             busy: false,
             prompt: None,
             selected_pin: 0,
-            i2c: I2cState { found: None },
+            i2c: I2cState {
+                found: None,
+                address: 0x50,
+                read_length: 1,
+                input: String::new(),
+                history: VecDeque::new(),
+            },
             spi: SpiState {
                 speed_hz: 1_000_000,
                 mode: 0,
@@ -199,6 +214,35 @@ impl App {
     /// silently sees nothing — the IO buffers are unpowered.
     pub fn supply_on(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.status.psu.enabled)
+    }
+
+    pub fn push_i2c(&mut self, sent: bool, text: String) {
+        if self.i2c.history.len() == UART_SCROLLBACK {
+            self.i2c.history.pop_front();
+        }
+        self.i2c.history.push_back(Line { sent, text });
+    }
+
+    /// Step through the addresses a scan found, so a device can be selected
+    /// without retyping what is already on screen.
+    pub fn select_neighbour(&mut self, forward: bool) {
+        let found = self.i2c.found.clone().unwrap_or_default();
+        if found.is_empty() {
+            // Nothing scanned: walk the whole 7-bit space instead.
+            self.i2c.address = if forward {
+                (self.i2c.address + 1).min(0x77)
+            } else {
+                self.i2c.address.saturating_sub(1).max(0x08)
+            };
+            return;
+        }
+        let current = found.iter().position(|a| *a == self.i2c.address);
+        let next = match (current, forward) {
+            (Some(i), true) => (i + 1) % found.len(),
+            (Some(i), false) => (i + found.len() - 1) % found.len(),
+            (None, _) => 0,
+        };
+        self.i2c.address = found[next];
     }
 
     pub fn push_spi(&mut self, sent: bool, text: String) {

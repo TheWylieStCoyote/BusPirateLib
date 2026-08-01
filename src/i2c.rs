@@ -61,13 +61,16 @@ impl<'a> I2c<'a> {
 
     /// START, address+W, `data`, STOP.
     pub fn write(&mut self, address: SevenBitAddress, data: &[u8]) -> Result<()> {
-        self.exchange(address, data, 0, true)?;
+        self.exchange(address, data, 0, true)
+            .map_err(|e| no_ack(address, e))?;
         Ok(())
     }
 
     /// START, address+R, read `buf.len()` bytes, STOP.
     pub fn read(&mut self, address: SevenBitAddress, buf: &mut [u8]) -> Result<()> {
-        let data = self.exchange(address, &[], buf.len(), true)?;
+        let data = self
+            .exchange(address, &[], buf.len(), true)
+            .map_err(|e| no_ack(address, e))?;
         fill(buf, data)
     }
 
@@ -78,7 +81,9 @@ impl<'a> I2c<'a> {
         write: &[u8],
         read: &mut [u8],
     ) -> Result<()> {
-        let data = self.exchange(address, write, read.len(), true)?;
+        let data = self
+            .exchange(address, write, read.len(), true)
+            .map_err(|e| no_ack(address, e))?;
         fill(read, data)
     }
 
@@ -107,6 +112,9 @@ impl<'a> I2c<'a> {
     }
 
     /// One BPIO2 `DataRequest`. `write` excludes the address byte.
+    ///
+    /// Failures are relabelled with the address, since the firmware's generic
+    /// string says nothing about which device did not answer.
     fn exchange(
         &mut self,
         address: SevenBitAddress,
@@ -115,6 +123,23 @@ impl<'a> I2c<'a> {
         stop: bool,
     ) -> Result<Vec<u8>> {
         self.bp.i2c_exchange(address, write, read_len, stop)
+    }
+}
+
+/// Say which address failed, and be honest about what is not knowable.
+///
+/// The firmware's I2C handler distinguishes `HWI2C_NACK` from `HWI2C_TIMEOUT`,
+/// but `bpio.c` collapses every non-zero return into one string
+/// ("Protocol request failed"), so the difference is lost at the protocol
+/// boundary and this cannot report which of the two happened.
+fn no_ack(address: u8, error: Error) -> Error {
+    match error {
+        Error::Device(message) if message == "Protocol request failed" => Error::Device(format!(
+            "no answer from 0x{address:02x} — either it did not acknowledge, or the bus \
+             timed out. BPIO2 reports both the same way, so this cannot tell you which. \
+             Check the pull-ups and that something is actually at that address"
+        )),
+        other => other,
     }
 }
 

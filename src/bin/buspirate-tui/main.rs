@@ -160,6 +160,7 @@ fn run(
                     app.note = Some(message);
                 }
                 Event::ScanResult(found) => app.i2c.found = Some(found),
+                Event::I2cResult(text) => app.push_i2c(false, text),
                 Event::OneWireResult(text) => app.push_onewire(false, text),
                 Event::SpiResult(data) => {
                     let hex = data
@@ -213,10 +214,14 @@ fn handle_key(app: &mut App, device: &Device, key: KeyEvent) {
 
     // The UART and SPI panels take printable keys for their input lines, so
     // panel switching there is tab only. Elsewhere the number keys work too.
-    let typing = matches!(app.panel, Panel::Uart | Panel::Spi | Panel::OneWire);
+    let typing = matches!(
+        app.panel,
+        Panel::Uart | Panel::Spi | Panel::OneWire | Panel::I2c
+    );
 
     match key.code {
         KeyCode::Tab => app.panel = app.panel.next(),
+        _ if typing && app.panel == Panel::I2c => handle_i2c_key(app, device, key),
         _ if typing && app.panel == Panel::Spi => handle_spi_key(app, device, key),
         _ if typing && app.panel == Panel::OneWire => handle_onewire_key(app, device, key),
         _ if typing => handle_uart_key(app, device, key),
@@ -229,8 +234,8 @@ fn handle_key(app: &mut App, device: &Device, key: KeyEvent) {
         KeyCode::Char('6') => app.panel = Panel::Log,
         _ => match app.panel {
             Panel::Pins => handle_pins_key(app, device, key),
-            Panel::I2c => handle_i2c_key(app, device, key),
-            Panel::Spi | Panel::OneWire | Panel::Uart | Panel::Log => {}
+            // The rest take printable keys and are dispatched above.
+            Panel::I2c | Panel::Spi | Panel::OneWire | Panel::Uart | Panel::Log => {}
         },
     }
 }
@@ -261,6 +266,9 @@ fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
                         }),
                         Err(message) => app.alert = Some(message),
                     }
+                }
+                (PromptKind::I2cReadLength, Ok(length)) => {
+                    app.i2c.read_length = length as usize;
                 }
                 (PromptKind::SpiReadLength, Ok(length)) => {
                     app.spi.read_length = length as usize;
@@ -328,14 +336,74 @@ fn handle_pins_key(app: &mut App, device: &Device, key: KeyEvent) {
 }
 
 fn handle_i2c_key(app: &mut App, device: &Device, key: KeyEvent) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Char('s') => {
+        // Only hex digits and spaces reach the input, which leaves the other
+        // letters free as commands — no control-key soup for `scan`.
+        KeyCode::Char(c) if !control && (c.is_ascii_hexdigit() || c == ' ') => {
+            app.i2c.input.push(c)
+        }
+        KeyCode::Char('s') if !control => {
             app.i2c.found = None;
             device.send(Command::I2cScan { power: false });
         }
-        KeyCode::Char('P') => {
+        KeyCode::Char('P') if !control => {
             app.i2c.found = None;
             device.send(Command::I2cScan { power: true });
+        }
+        KeyCode::Up => app.select_neighbour(false),
+        KeyCode::Down => app.select_neighbour(true),
+        KeyCode::Backspace => {
+            app.i2c.input.pop();
+        }
+        KeyCode::Char('l') if control => app.i2c.history.clear(),
+        KeyCode::Char('n') if control => {
+            app.prompt = Some(Prompt {
+                label: "read bytes".to_string(),
+                input: app.i2c.read_length.to_string(),
+                kind: PromptKind::I2cReadLength,
+            })
+        }
+        // A bare read, for parts that stream from an internal pointer.
+        KeyCode::Char('r') if control => {
+            app.push_i2c(
+                true,
+                format!(
+                    "read {} from 0x{:02x}",
+                    app.i2c.read_length, app.i2c.address
+                ),
+            );
+            device.send(Command::I2cTransfer {
+                address: app.i2c.address,
+                write: Vec::new(),
+                read_length: app.i2c.read_length,
+            });
+        }
+        KeyCode::Enter => {
+            let text = std::mem::take(&mut app.i2c.input);
+            match buspiratelib::hex::parse_bytes(std::slice::from_ref(&text)) {
+                Ok(bytes) if bytes.is_empty() => {
+                    app.alert = Some("nothing to send".to_string());
+                }
+                Ok(bytes) => {
+                    app.push_i2c(
+                        true,
+                        format!(
+                            "0x{:02x} <- {text}   then read {}",
+                            app.i2c.address, app.i2c.read_length
+                        ),
+                    );
+                    device.send(Command::I2cTransfer {
+                        address: app.i2c.address,
+                        write: bytes,
+                        read_length: app.i2c.read_length,
+                    });
+                }
+                Err(message) => {
+                    app.i2c.input = text;
+                    app.alert = Some(message);
+                }
+            }
         }
         _ => {}
     }

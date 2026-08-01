@@ -60,6 +60,14 @@ impl Command {
                     }
                 )
             }
+            Command::I2cTransfer {
+                address,
+                write,
+                read_length,
+            } => format!(
+                "i2c 0x{address:02x}: write {} bytes, read {read_length}",
+                write.len()
+            ),
             Command::SpiEnter { speed_hz, mode } => {
                 format!("enter SPI at {speed_hz} Hz, mode {mode}")
             }
@@ -103,6 +111,12 @@ pub enum Command {
     I2cScan {
         power: bool,
     },
+    /// One I2C transaction against `address`: write, then read if asked.
+    I2cTransfer {
+        address: u8,
+        write: Vec<u8>,
+        read_length: usize,
+    },
     /// Enter SPI mode and stay there.
     SpiEnter {
         speed_hz: u32,
@@ -144,6 +158,8 @@ pub enum Event {
     /// Something worth telling the user that is not an error.
     Note(String),
     ScanResult(Vec<u8>),
+    /// A line for the I2C panel.
+    I2cResult(String),
     /// Bytes returned by an SPI transaction.
     SpiResult(Vec<u8>),
     /// A line for the 1-Wire panel.
@@ -368,6 +384,43 @@ impl Worker {
                 // listening for pushes that can no longer arrive.
                 self.uart_active = false;
                 self.scan(power)
+            }
+
+            Command::I2cTransfer {
+                address,
+                write,
+                read_length,
+            } => {
+                // Entering I2C ends UART mode on the device.
+                self.uart_active = false;
+                let mut buf = vec![0u8; read_length];
+                let outcome = self.bp.i2c(I2cConfig::default()).and_then(|mut i2c| {
+                    match (write.is_empty(), read_length) {
+                        // A bare read, for parts that stream from an internal
+                        // pointer rather than taking a register number.
+                        (true, _) => i2c.read(address, &mut buf).map(|()| true),
+                        (false, 0) => i2c.write(address, &write).map(|()| false),
+                        (false, _) => i2c.write_read(address, &write, &mut buf).map(|()| true),
+                    }
+                });
+                match outcome {
+                    Ok(true) => {
+                        let hex = buf
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = self.events.send(Event::I2cResult(hex));
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        let _ = self
+                            .events
+                            .send(Event::I2cResult(format!("wrote {} bytes", write.len())));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
 
             Command::SpiEnter { speed_hz, mode } => {

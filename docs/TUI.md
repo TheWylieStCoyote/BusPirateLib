@@ -150,7 +150,7 @@ says so.
 | Panel | Keys |
 | --- | --- |
 | Pins | up/down select, `h` high, `l` low, `i` release to input, `p` supply on (prompts for mV), `o` supply off, `u` pull-ups |
-| I2C | `s` scan, `P` scan with supply and pull-ups |
+| I2C | `s` scan, `P` scan with supply and pull-ups, up/down pick an address, type hex and `enter` to write-then-read, `^R` read only, `^N` read length, `^L` clear |
 | 1-Wire | `enter` connect, `^R` reset and report presence, `^O` read ROM, `^K` skip ROM, `^N` read length, or type hex to reset-write-read |
 | SPI | `enter` connect, then type hex and `enter` to transfer; `^D` duplex/write-then-read, `^R` read length, `^M` mode, `^S` speed, `^J` JEDEC probe, `^L` clear |
 | UART | `enter` connect, then type and `enter` to send; `^H` hex/text, `^B` baud, `^L` clear |
@@ -163,6 +163,11 @@ says so.
 3. ✅ I2C panel: the scan grid and the floating-bus warning.
 4. ✅ The UART terminal.
 5. ✅ Log panel.
+8. ✅ I2C transactions — the panel found devices and could not then talk to
+   them, which made it the one place the TUI was strictly less capable than
+   the CLI. Write, read, and the write-then-read that nearly every part wants:
+   send a register number, read its value. Addresses are picked with up/down
+   from the scan results rather than retyped.
 7. ✅ 1-Wire panel — reset with real presence reporting, READ ROM with the
    family code decoded, SKIP ROM, and a transfer console. No device search:
    BPIO2 cannot express one, so the empty panel says so rather than leaving

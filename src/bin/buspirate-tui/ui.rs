@@ -208,19 +208,35 @@ fn draw_pins(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_i2c(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default().borders(Borders::ALL).title(" I2C ");
-    let mut lines = Vec::new();
+    // The grid only earns its space once a scan has run.
+    let grid_rows = if app.i2c.found.is_some() { 12 } else { 7 };
+    let warn = u16::from(!app.pullups_on());
+    let [grid_area, history_area, warn_area, input_area, help_area] = Layout::vertical([
+        Constraint::Length(grid_rows),
+        Constraint::Min(2),
+        Constraint::Length(warn),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
 
+    let mut lines = Vec::new();
     match &app.i2c.found {
         None => {
-            lines.push(TLine::from(dim("no scan yet.")));
+            lines.push(TLine::from(dim("s scan   P scan with supply and pull-ups")));
             lines.push(TLine::from(""));
+            lines.push(TLine::from(dim(
+                "Then pick an address with up/down and type hex to talk to it.",
+            )));
+            lines.push(TLine::from(dim(
+                "Enter writes those bytes and reads back — the register read",
+            )));
+            lines.push(TLine::from(dim("that nearly every I2C part expects.")));
         }
         Some(found) => {
-            lines.push(TLine::from(vec![
-                dim("     "),
-                dim("0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"),
-            ]));
+            lines.push(TLine::from(dim(
+                "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f",
+            )));
             for row in 0..8u8 {
                 let mut spans = vec![dim_owned(format!(" {:02x}  ", row * 16))];
                 for col in 0..16u8 {
@@ -229,11 +245,21 @@ fn draw_i2c(frame: &mut Frame, area: Rect, app: &App) {
                     if !(0x08..=0x77).contains(&address) {
                         spans.push(dim("   "));
                     } else if found.contains(&address) {
-                        spans.push(Span::styled(
-                            format!("{address:02x} "),
+                        let style = if address == app.i2c.address {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Green)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
                             Style::default()
                                 .fg(Color::Green)
-                                .add_modifier(Modifier::BOLD),
+                                .add_modifier(Modifier::BOLD)
+                        };
+                        spans.push(Span::styled(format!("{address:02x} "), style));
+                    } else if address == app.i2c.address {
+                        spans.push(Span::styled(
+                            format!("{address:02x} "),
+                            Style::default().add_modifier(Modifier::REVERSED),
                         ));
                     } else {
                         spans.push(dim(" . "));
@@ -241,48 +267,87 @@ fn draw_i2c(frame: &mut Frame, area: Rect, app: &App) {
                 }
                 lines.push(TLine::from(spans));
             }
-            lines.push(TLine::from(""));
 
             if safety::looks_floating(found.len()) {
                 // The single most misleading result this hardware produces.
                 lines.push(TLine::from(Span::styled(
                     format!(
-                        "{} addresses answered: the bus looks unpowered.",
+                        "{} addresses answered: the bus looks unpowered. With no pull-ups \
+                         SDA floats and every address appears to acknowledge. Press P.",
                         found.len()
                     ),
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 )));
-                lines.push(TLine::from(dim(
-                    "with no pull-ups SDA floats and every address appears to acknowledge.",
-                )));
-                lines.push(TLine::from(dim(
-                    "press P to scan with the supply and pull-ups switched on.",
-                )));
             } else if found.is_empty() {
-                lines.push(TLine::from(dim("nothing responded.")));
                 lines.push(TLine::from(dim(
-                    "if the bus is unpowered, press P to scan with power and pull-ups.",
+                    "nothing responded. If the bus is unpowered, press P.",
                 )));
             } else {
-                lines.push(TLine::from(format!(
-                    "{} device(s): {}",
-                    found.len(),
-                    found
-                        .iter()
-                        .map(|a| format!("0x{a:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )));
+                lines.push(TLine::from(format!("{} device(s) found", found.len())));
             }
         }
     }
 
-    lines.push(TLine::from(""));
-    lines.push(TLine::from(dim(
-        "s scan   P scan with supply and pull-ups (left on; restored when you quit)",
-    )));
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" I2C — talking to 0x{:02x} ", app.i2c.address)),
+        ),
+        grid_area,
+    );
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let rows = history_area.height as usize;
+    let history: Vec<TLine> = app
+        .i2c
+        .history
+        .iter()
+        .rev()
+        .take(rows)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let (prefix, colour) = if line.sent {
+                ("> ", Color::Cyan)
+            } else {
+                ("< ", Color::Green)
+            };
+            TLine::from(Span::styled(
+                format!("{prefix}{}", line.text),
+                Style::default().fg(colour),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(history), history_area);
+
+    if warn == 1 {
+        // I2C is open drain like 1-Wire; without pull-ups nothing works and the
+        // scan lies rather than failing.
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                " ! pull-ups are off — I2C needs them; a scan will report every address",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
+            warn_area,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(format!("{}_", app.i2c.input)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" send to 0x{:02x} (hex) ", app.i2c.address)),
+        ),
+        input_area,
+    );
+
+    frame.render_widget(
+        Paragraph::new(dim(
+            "enter write+read   ^R read only   ^N read len   up/down address   s scan   P powered scan   ^L clear",
+        )),
+        help_area,
+    );
 }
 
 fn draw_spi(frame: &mut Frame, area: Rect, app: &App) {

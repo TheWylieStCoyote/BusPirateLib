@@ -5,7 +5,8 @@ already built usable without writing Rust, and to bake in the traps this
 project has spent a lot of effort discovering, so a user hits a warning instead
 of a wrong answer.
 
-Status: **specification, not yet implemented.**
+Status: **implemented**, except `logic` capture (see below). Install with
+`cargo install --path . --features cli`.
 
 ## Shape
 
@@ -35,7 +36,9 @@ Installed with `cargo install buspiratelib --features cli`.
 | `-t, --timeout <MS>` | 1000 | Raised automatically for commands that need it |
 | `-v, -vv` | off | Maps to the `log` levels already in the crate: `-v` is debug, `-vv` is trace with full frame dumps |
 | `--json` | off | Machine-readable output for scripting |
-| `--no-color` | auto | Also honours `NO_COLOR` |
+
+Colour and `--no-color` were specified but **not implemented**: the output is
+plain text. Worth adding, but nothing depends on it.
 
 Auto-discovery matters: every example in this repo has hardcoded
 `/dev/ttyACM2`, and the port renumbers whenever the device re-enumerates.
@@ -126,9 +129,12 @@ buspirate adc --watch               # continuous, like a voltmeter
 `adc` prints volts with the measured caveats in `--help`: a driven-low pin
 reads about 25 mV rather than zero, a floating pin 60–75 mV.
 
-`pins watch` reuses the polling logic from `examples/logic_poll.rs`, including
-its aliasing warning — the poll ceiling is roughly 200 Hz, and a faster signal
-produces a plausible but wrong frequency rather than nothing.
+`pins watch` prints only transitions, marking which pins moved with `^` and `v`.
+
+It does **not** yet carry the aliasing warning from `examples/logic_poll.rs`.
+The poll ceiling is around 200 Hz, so anything faster is sampled into a
+plausible but wrong picture — the example warns about that and the CLI should
+too. Outstanding.
 
 ### Capture
 
@@ -148,7 +154,7 @@ after `feat/sump_logic` merges.
 **Hex input** accepts `0x50`, `50`, `ff00ff`, and space- or dash-separated runs
 (`cc-be`, `de ad be ef`). Odd-length bare hex is an error rather than a guess.
 
-**Human output** is aligned and colourised when the terminal supports it:
+**Human output** is aligned plain text (colour is not implemented):
 
 ```
 $ buspirate status
@@ -176,8 +182,12 @@ development:
 1. `power on 0` is refused — the firmware silently gives ~3.3 V.
 2. `i2c scan` returning all 112 addresses is reported as "bus looks unpowered",
    not as 112 devices.
-3. Any command that enables the supply restores it on exit, including on error
-   and on Ctrl-C, so an aborted command cannot leave the rail live at 5 V.
+3. `i2c scan --power` restores the previous supply and pull-up state afterwards,
+   including when the scan fails, so an error cannot leave the rail live.
+
+   **Not on Ctrl-C.** There is no signal handler, so interrupting a `--power`
+   scan leaves the supply enabled. That is a real gap rather than a decision;
+   it needs a handler, and the spec previously claimed otherwise.
 4. `--json` never mixes prose into stdout.
 
 ## Explicit non-goals for v1
@@ -190,9 +200,22 @@ development:
 
 ## Build order
 
-1. Skeleton: global options, `list`, `status`, `modes`, exit codes, `--json`.
-2. Power and pins, with the safety rules, since those are what make it usable
-   at a bench.
-3. The buses: i2c, spi, uart, onewire, led.
-4. `adc --watch`, `pins watch`, `uart monitor`.
-5. Shell completions via `clap_complete`, and a man page.
+1. ✅ Skeleton: global options, `list`, `status`, `modes`, exit codes, `--json`.
+2. ✅ Power and pins, with the safety rules.
+3. ✅ The buses: i2c, spi, uart, onewire, led.
+4. ✅ `adc --watch`, `pins watch`, `uart monitor`.
+5. ✅ Shell completions via `clap_complete`, and a man page via `clap_mangen`.
+
+Remaining: `logic` capture, which waits on `feat/sump_logic`.
+
+## A rule that had to be learned twice
+
+Argument validation runs in a `validate()` pass **before any device is opened**.
+Both the power/pins work and the bus work were first written with the checks
+inside the command bodies, and both times the result was that
+`buspirate i2c write 0xA0 00` reported "no Bus Pirate found" — hiding the actual
+mistake — and none of the rules could be exercised without hardware.
+
+That is why the 7-bit address check, the odd-hex-digit check, the SPI mode
+range, the colour format and the 0 mV refusal all live in one place away from
+the device.

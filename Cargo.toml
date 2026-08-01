@@ -32,6 +32,8 @@ cobs = "0.5"
 log = "0.4"
 pyo3 = { version = "0.29", optional = true }
 clap = { version = "4.6", features = ["derive", "env"], optional = true }
+clap_complete = { version = "4.6", optional = true }
+clap_mangen = { version = "0.3", optional = true }
 serde_json = { version = "1", optional = true }
 
 [features]
@@ -40,7 +42,7 @@ serde_json = { version = "1", optional = true }
 python = ["dep:pyo3", "pyo3/extension-module"]
 # The `buspirate` command-line tool. Optional so library users do not pull in
 # clap; install with `cargo install buspiratelib --features cli`.
-cli = ["dep:clap", "dep:serde_json"]
+cli = ["dep:clap", "dep:clap_complete", "dep:clap_mangen", "dep:serde_json"]
 
 [dev-dependencies]
 # So examples can surface the crate's logs via RUST_LOG.

@@ -56,7 +56,7 @@ found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 | UART `bytes_read: N` blocks for **1 s per byte** (`bpio_uart.c:33`), the clock resetting on each arrival | any host timeout under N seconds desyncs the stream rather than failing cleanly |
 | A UART read timeout **discards bytes already taken from the FIFO** (`data_read_truncate(B, 0)`, `bpio.c:666`) | received data is lost, not delayed |
 | Unsolicited `is_async` push is emitted **only while no request is outstanding** (`bpio.c:790`) | polling to monitor a line suppresses the data it is polling for |
-| **UART receive does nothing unless the supply is on** — the IO direction buffers are unpowered otherwise | TX never drives; reads fail with a message identical to a wiring fault |
+| **The IO pins do nothing unless the supply is on** — the direction buffers are unpowered otherwise | UART never drives or receives, and a pin set high stays at 0.07 V while still reporting itself as an output |
 | A spurious `0x00` **intermittently** precedes unsolicited UART data | a monitor shows a leading NUL that nobody transmitted |
 
 Both of the last two were measured with a jumper from IO4 to IO5, not read out

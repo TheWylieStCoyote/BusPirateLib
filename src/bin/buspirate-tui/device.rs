@@ -9,6 +9,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use buspiratelib::i2c::I2cConfig;
+use buspiratelib::power::PsuStatus;
+use buspiratelib::safety;
+use buspiratelib::uart::UartConfig;
 use buspiratelib::{BusPirate, Status};
 
 /// How often the header is refreshed when nothing else is happening.
@@ -17,20 +21,85 @@ use buspiratelib::{BusPirate, Status};
 /// so this is a single 5.3 ms round trip — about 2.5% of the device's time.
 const REFRESH: Duration = Duration::from_millis(200);
 
-/// Idle sleep. Short enough that a keystroke-driven command is picked up
-/// promptly, long enough not to spin a core.
+/// How long to listen for unsolicited UART data in one go. Short, so a command
+/// typed during the wait is picked up promptly.
+const LISTEN: Duration = Duration::from_millis(50);
+
+/// Idle sleep when there is nothing else to do.
 const TICK: Duration = Duration::from_millis(10);
 
+/// Settling time after switching the supply on, before the bus is trusted.
+const SETTLE: Duration = Duration::from_millis(200);
+
+impl Command {
+    /// What to write in the log panel. The library logs only unusual events —
+    /// a healthy status poll produces nothing — so without this the panel looks
+    /// broken rather than quiet.
+    fn describe(&self) -> String {
+        match self {
+            Command::Shutdown => "shutdown".to_string(),
+            Command::SetSupply {
+                millivolts,
+                milliamps,
+            } => format!("supply on: {millivolts} mV, {milliamps} mA limit"),
+            Command::SupplyOff => "supply off".to_string(),
+            Command::Pullups(on) => format!("pull-ups {}", if *on { "on" } else { "off" }),
+            Command::SetPin { pin, level } => match level {
+                Some(true) => format!("IO{pin} driven high"),
+                Some(false) => format!("IO{pin} driven low"),
+                None => format!("IO{pin} released to input"),
+            },
+            Command::I2cScan { power } => {
+                format!(
+                    "i2c scan{}",
+                    if *power {
+                        " with power and pull-ups"
+                    } else {
+                        ""
+                    }
+                )
+            }
+            Command::UartEnter { baud } => format!("enter UART at {baud} baud"),
+            Command::UartWrite(bytes) => format!("uart transmit {} bytes", bytes.len()),
+        }
+    }
+}
+
 pub enum Command {
-    /// Stop, tidy up, and drop the device.
     Shutdown,
+    SetSupply {
+        millivolts: u32,
+        milliamps: u16,
+    },
+    SupplyOff,
+    Pullups(bool),
+    /// Drive a pin. `None` releases it back to an input.
+    SetPin {
+        pin: u8,
+        level: Option<bool>,
+    },
+    /// Probe every non-reserved address, optionally powering the bus first.
+    I2cScan {
+        power: bool,
+    },
+    /// Enter UART mode and stay there, so later writes cost one round trip.
+    UartEnter {
+        baud: u32,
+    },
+    UartWrite(Vec<u8>),
 }
 
 pub enum Event {
-    /// A fresh reading of everything the header shows.
     Snapshot(Box<Snapshot>),
     /// A request failed. The thread keeps going; one bad poll is not fatal.
     Failed(String),
+    /// Something worth telling the user that is not an error.
+    Note(String),
+    ScanResult(Vec<u8>),
+    /// Bytes that arrived on UART RX without being asked for.
+    UartRx(Vec<u8>),
+    /// A long operation started or finished, so the UI can say it is busy.
+    Busy(bool),
     /// The thread has stopped and will send nothing further.
     Stopped,
 }
@@ -54,44 +123,18 @@ impl Device {
     /// Opening happens on the caller's thread deliberately: a missing or silent
     /// device should be reported as ordinary text before the terminal is put
     /// into raw mode, not flashed behind a UI that is about to exit.
-    pub fn spawn(mut bp: BusPirate) -> Self {
+    pub fn spawn(bp: BusPirate) -> Self {
         let (commands, command_rx) = channel();
         let (event_tx, events) = channel();
 
         let thread = thread::spawn(move || {
-            let mut last_refresh: Option<Instant> = None;
-
-            loop {
-                match command_rx.try_recv() {
-                    Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
-                    Err(TryRecvError::Empty) => {}
-                }
-
-                let due = last_refresh.is_none_or(|at| at.elapsed() >= REFRESH);
-                if due {
-                    let started = Instant::now();
-                    let event = match bp.status() {
-                        Ok(status) => Event::Snapshot(Box::new(Snapshot {
-                            status,
-                            round_trip: started.elapsed(),
-                        })),
-                        Err(e) => Event::Failed(e.to_string()),
-                    };
-                    last_refresh = Some(Instant::now());
-                    // A send failure means the UI is gone; there is nothing
-                    // left to report to.
-                    if event_tx.send(event).is_err() {
-                        break;
-                    }
-                }
-
-                thread::sleep(TICK);
-            }
-
-            // Tidy-up goes here as panels gain the ability to change device
-            // state. Nothing yet changes it, so there is nothing to undo —
-            // said explicitly so the gap is not mistaken for an oversight.
-            let _ = event_tx.send(Event::Stopped);
+            let mut worker = Worker {
+                bp,
+                events: event_tx,
+                uart_active: false,
+                original_supply: None,
+            };
+            worker.run(&command_rx);
         });
 
         Self {
@@ -100,15 +143,258 @@ impl Device {
             thread: Some(thread),
         }
     }
-}
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        // Ask first, then wait. The thread holds the serial port, and leaving
-        // it running past the UI would keep the port open against the next run.
+    /// Stop the thread and collect anything it said on the way out.
+    ///
+    /// The supply restore happens during shutdown, so its note is produced
+    /// after the UI has stopped reading events. Draining here is what keeps it
+    /// from being written to a channel nobody is listening to.
+    pub fn shutdown(mut self) -> Vec<String> {
         let _ = self.commands.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        let mut notes = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let Event::Note(message) = event {
+                notes.push(message);
+            }
+        }
+        notes
+    }
+
+    pub fn send(&self, command: Command) {
+        // A dead thread shows up as the event channel closing; there is nothing
+        // useful to do with the failure here.
+        let _ = self.commands.send(command);
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Ask first, then wait. The thread holds the serial port and may still
+        // have the supply to put back, and leaving it running past the UI would
+        // keep the port open against the next run.
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Worker {
+    bp: BusPirate,
+    events: Sender<Event>,
+    /// Whether the device is currently in UART mode. Tracked so a keystroke
+    /// costs one round trip instead of re-entering the mode every time — and
+    /// because re-entering it risks discarding buffered receive data.
+    uart_active: bool,
+    /// The supply state before this session first touched it, so exiting can
+    /// put it back. Recorded on the first change, never overwritten.
+    original_supply: Option<PsuStatus>,
+}
+
+impl Worker {
+    fn run(&mut self, commands: &Receiver<Command>) {
+        let mut last_refresh: Option<Instant> = None;
+
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
+                Ok(command) => {
+                    // Long operations are announced so the UI can show it is
+                    // busy rather than looking frozen.
+                    let _ = self.events.send(Event::Busy(true));
+                    let description = command.describe();
+                    let started = Instant::now();
+                    self.execute(command);
+                    log::info!(
+                        "{description} ({:.0} ms)",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                    let _ = self.events.send(Event::Busy(false));
+                    // Force a refresh: a command almost always changes
+                    // something the header shows.
+                    last_refresh = None;
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+
+            if last_refresh.is_none_or(|at| at.elapsed() >= REFRESH) {
+                let started = Instant::now();
+                let event = match self.bp.status() {
+                    Ok(status) => Event::Snapshot(Box::new(Snapshot {
+                        status,
+                        round_trip: started.elapsed(),
+                    })),
+                    Err(e) => Event::Failed(e.to_string()),
+                };
+                last_refresh = Some(Instant::now());
+                if self.events.send(event).is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            if self.uart_active {
+                // Listening sends nothing, which is what makes it work: the
+                // firmware pushes received data only while no request is
+                // outstanding. This doubles as the idle sleep.
+                match self.bp.poll_async(LISTEN) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if !frame.is_empty() {
+                                let _ = self.events.send(Event::UartRx(frame));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.events.send(Event::Failed(e.to_string()));
+                    }
+                }
+            } else {
+                thread::sleep(TICK);
+            }
+        }
+
+        self.restore();
+        let _ = self.events.send(Event::Stopped);
+    }
+
+    fn execute(&mut self, command: Command) {
+        let result = match command {
+            // Handled by the caller.
+            Command::Shutdown => Ok(()),
+
+            Command::SetSupply {
+                millivolts,
+                milliamps,
+            } => {
+                if let Err(message) = safety::check_supply_mv(millivolts) {
+                    let _ = self.events.send(Event::Failed(message));
+                    return;
+                }
+                self.remember_supply();
+                self.bp.power().enable(millivolts, milliamps).map(|_| ())
+            }
+
+            Command::SupplyOff => {
+                self.remember_supply();
+                self.bp.power().disable()
+            }
+
+            Command::Pullups(on) => {
+                self.remember_supply();
+                self.bp.power().pullups(on)
+            }
+
+            Command::SetPin { pin, level } => match level {
+                Some(high) => self.bp.io().set_pin(pin, high),
+                // Direction bit cleared for this pin only: back to an input,
+                // leaving the other seven alone.
+                None => self.bp.io().set_direction(1 << pin, 0),
+            },
+
+            Command::I2cScan { power } => {
+                // Entering I2C mode ends UART mode on the device, so stop
+                // listening for pushes that can no longer arrive.
+                self.uart_active = false;
+                self.scan(power)
+            }
+
+            Command::UartEnter { baud } => {
+                let config = UartConfig {
+                    baud,
+                    ..Default::default()
+                };
+                match self.bp.uart(config) {
+                    Ok(_) => {
+                        self.uart_active = true;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
+            Command::UartWrite(bytes) => {
+                // Deliberately not `bp.uart()`: that re-enters the mode, which
+                // costs two extra round trips per line and risks discarding
+                // buffered receive data.
+                self.bp.uart_exchange(&bytes, 0).map(|_| ())
+            }
+        };
+
+        if let Err(e) = result {
+            log::warn!("request failed: {e}");
+            let _ = self.events.send(Event::Failed(e.to_string()));
+        }
+    }
+
+    fn scan(&mut self, power: bool) -> buspiratelib::Result<()> {
+        if power {
+            self.remember_supply();
+            self.bp.power().enable(3300, 300)?;
+            self.bp.power().pullups(true)?;
+            thread::sleep(SETTLE);
+        }
+
+        let found = self
+            .bp
+            .i2c(I2cConfig::default())
+            .and_then(|mut i2c| i2c.scan())?;
+
+        let _ = self.events.send(Event::ScanResult(found));
+        Ok(())
+    }
+
+    /// Record the supply state before this session first changes it.
+    ///
+    /// Called before every change and deliberately keeps only the first one:
+    /// what matters on exit is how the device looked when we arrived, not how
+    /// it looked one step ago.
+    fn remember_supply(&mut self) {
+        if self.original_supply.is_none()
+            && let Ok(psu) = self.bp.power().measure()
+        {
+            self.original_supply = Some(psu);
+        }
+    }
+
+    /// Put the supply back the way it was found.
+    ///
+    /// A live rail outliving the UI that switched it on is the failure this
+    /// project keeps circling back to. For a supply that persists past the
+    /// session, `buspirate power on` is the tool.
+    fn restore(&mut self) {
+        let Some(original) = self.original_supply.take() else {
+            return;
+        };
+
+        let changed = match self.bp.power().measure() {
+            Ok(now) => now.enabled != original.enabled,
+            // Cannot tell, so act on the safer assumption.
+            Err(_) => true,
+        };
+        if !changed {
+            return;
+        }
+
+        let outcome = if original.enabled {
+            self.bp
+                .power()
+                .enable(original.set_mv, original.set_ma as u16)
+                .map(|_| ())
+        } else {
+            let _ = self.bp.power().pullups(false);
+            self.bp.power().disable()
+        };
+
+        let note = match (outcome, original.enabled) {
+            (Ok(()), true) => format!("supply restored to {} mV", original.set_mv),
+            (Ok(()), false) => "supply and pull-ups switched back off".to_string(),
+            (Err(e), _) => format!("could not restore the supply: {e}"),
+        };
+        let _ = self.events.send(Event::Note(note));
     }
 }

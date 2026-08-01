@@ -4,8 +4,8 @@ Design notes for an interactive terminal UI over this library. `docs/CLI.md`
 covers the one-shot tool; this covers the one thing that tool structurally
 cannot do.
 
-Status: **step 1 of 5 done** — the skeleton runs against hardware and the live
-header works. Build with `cargo build --features tui`, run `buspirate-tui`.
+Status: **all five steps done**, verified against hardware. Build with
+`cargo build --features tui`, run `buspirate-tui`.
 
 Exit codes match the CLI's: 0 success, 1 device error, 3 nothing to talk to.
 A TUI that never manages to open the port must not report success.
@@ -112,13 +112,15 @@ close to free and is the difference between "it didn't work" and knowing why.
 ## Safety rules
 
 Every rule the CLI enforces, for the same reasons, plus what the loopback work
-turned up. These are currently duplicated in `src/bin/buspirate/main.rs`; the
-pure ones should move into the library so both binaries share one copy rather
-than drifting.
+turned up. These live in `src/safety.rs` in the library so both binaries share
+one copy rather than drifting, and so they can be tested without hardware.
 
 1. `power on 0` refused — the firmware substitutes ~3.3 V and reports success.
 2. An all-addresses I2C scan is reported as an unpowered bus, not 112 devices.
-3. Supply and pull-ups restored after a `--power` scan.
+3. Supply and pull-ups are restored when the session ends — including on
+   SIGTERM and SIGHUP. A powered scan deliberately leaves them on, since an
+   interactive session usually wants to keep working with the bus it just
+   found; the panel says so rather than claiming an immediate restore.
 4. **The UART panel warns when the supply is off.** Receive silently sees
    nothing, because the IO direction buffers are unpowered. In a TUI this is
    worse than in the CLI: a terminal that shows nothing looks like a dead link
@@ -132,18 +134,54 @@ than drifting.
 - **Exit must restore the device**, not just the terminal — supply off if the
   session enabled it. The same tidy-up problem Ctrl-C forced twice in the CLI,
   and the same rule applies: record the previous state before changing anything.
-- **Ctrl-C is a key event, not a signal**, once raw mode is on. SIGTERM still
-  needs handling so a killed session does not leave the rail live.
+- **Ctrl-C is a key event, not a signal**, once raw mode is on. SIGTERM and
+  SIGHUP are handled so a killed session does not leave the rail live; SIGKILL
+  cannot be, and does.
 - **The device thread must outlive nothing.** If it dies, the UI must say so
   rather than freezing on a channel that will never answer.
+
+## Keys
+
+Global: `tab` next panel, `^C` quit. `1`-`4` and `q` also work everywhere
+*except* the UART panel, which takes printable keys for its input line — `tab`
+is the escape hatch that always works, which is why the footer says so.
+
+| Panel | Keys |
+| --- | --- |
+| Pins | up/down select, `h` high, `l` low, `i` release to input, `p` supply on (prompts for mV), `o` supply off, `u` pull-ups |
+| I2C | `s` scan, `P` scan with supply and pull-ups |
+| UART | `enter` connect, then type and `enter` to send; `^H` hex/text, `^B` baud, `^L` clear |
+| Log | none; `-v` adds request detail, `-vv` full frame dumps |
 
 ## Build order
 
 1. ✅ Skeleton: device thread, channels, live header, clean exit, panic hook.
-2. Pins and ADC panel, with the supply controls.
-3. I2C panel: the scan grid and the floating-bus warning.
-4. The UART terminal.
-5. Log panel, and whatever polish the first real session demands.
+2. ✅ Pins and ADC panel, with the supply controls.
+3. ✅ I2C panel: the scan grid and the floating-bus warning.
+4. ✅ The UART terminal.
+5. ✅ Log panel.
+
+## What hardware testing changed
+
+The panels were driven through `tmux` against a real device — `capture-pane`
+gives the rendered screen, which piping cannot, since ratatui positions the
+cursor rather than emitting lines in order.
+
+**Driving a pin needs the supply too.** IO2 set high reads 3.319 V with the
+supply on and 0.070 V without, while still reporting itself as an output. The
+Pins panel contradicted the ADC beside it until it grew the same warning the
+UART panel has. Same cause: the IO buffers are unpowered.
+
+**A killed session left the rail live.** This document said SIGTERM needed
+handling and it had not been done; `tmux kill-session` was what exposed it,
+mid-test, on a session that had the supply on. SIGTERM and SIGHUP now set a flag
+that the UI loop turns into an ordinary exit, so the restore runs — verified for
+both. SIGKILL cannot be caught and does leave the rail live; nothing can change
+that.
+
+**The log panel started out looking broken.** The library logs only unusual
+events, so a healthy session produced an empty pane. The device thread now logs
+each command and how long it took, which is what makes the pane worth having.
 
 ## Non-goals
 

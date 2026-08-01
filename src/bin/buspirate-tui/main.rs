@@ -10,14 +10,17 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use buspiratelib::BusPirate;
-use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 mod app;
 mod device;
+mod logbuf;
+mod signal;
 mod ui;
 
-use app::{App, Panel};
-use device::{Device, Event};
+use app::{App, Panel, Prompt, PromptKind};
+use device::{Command, Device, Event};
+use logbuf::LogBuffer;
 
 /// Redraw cadence. Independent of the device poll rate — the UI stays
 /// responsive to keys whether or not a reading has arrived.
@@ -32,7 +35,24 @@ mod exit {
 }
 
 fn main() -> ExitCode {
-    let port = std::env::args().nth(1);
+    let mut port = None;
+    let mut verbosity = 0;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "-v" => verbosity = 1,
+            "-vv" => verbosity = 2,
+            other => port = Some(other.to_string()),
+        }
+    }
+
+    // Installed before the device opens so the log panel catches the probing
+    // that goes on during open(), which is exactly when things go wrong.
+    let log = LogBuffer::new();
+    log.install(match verbosity {
+        0 => log::LevelFilter::Info,
+        1 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    });
 
     // Open before touching the terminal. A missing device should print an
     // ordinary error, not flash a UI that is already exiting.
@@ -46,17 +66,27 @@ fn main() -> ExitCode {
         }
     };
 
+    // Must be in place before the supply can be switched on, so a killed
+    // session still reaches the tidy-up.
+    signal::install();
+
     // Installs a panic hook that restores the terminal first, so a backtrace is
     // readable and the shell is not left in raw mode.
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, bp, target);
+    let result = run(&mut terminal, bp, target, log);
     ratatui::restore();
 
     match result {
-        Ok(()) => ExitCode::from(exit::OK),
+        Ok(notes) => {
+            // Printed after restore(), or they would land in the alternate
+            // screen and vanish with it. What the session changed on the device
+            // is worth knowing once the UI is gone.
+            for note in notes {
+                eprintln!("{note}");
+            }
+            ExitCode::from(exit::OK)
+        }
         Err(e) => {
-            // Printed after restore(), or it would land in the alternate screen
-            // and vanish with it.
             eprintln!("error: {e}");
             ExitCode::from(exit::DEVICE_ERROR)
         }
@@ -97,11 +127,23 @@ fn open(port: Option<&str>) -> Result<(BusPirate, Target), String> {
     ))
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, bp: BusPirate, target: Target) -> io::Result<()> {
-    let mut app = App::new(target);
+fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    bp: BusPirate,
+    target: Target,
+    log: LogBuffer,
+) -> io::Result<Vec<String>> {
+    let mut app = App::new(target, log);
     let device = Device::spawn(bp);
+    let mut notes = Vec::new();
 
     while app.running {
+        // A termination signal leaves through the normal path rather than
+        // killing the process, so the supply gets put back.
+        if signal::terminating() {
+            app.running = false;
+        }
+
         // Everything the device has said since the last frame. Draining rather
         // than taking one keeps the display on the newest reading when the UI
         // falls behind.
@@ -112,6 +154,13 @@ fn run(terminal: &mut ratatui::DefaultTerminal, bp: BusPirate, target: Target) -
                     app.error = None;
                 }
                 Event::Failed(message) => app.error = Some(message),
+                Event::Note(message) => {
+                    notes.push(message.clone());
+                    app.note = Some(message);
+                }
+                Event::ScanResult(found) => app.i2c.found = Some(found),
+                Event::UartRx(bytes) => app.push_uart_rx(&bytes),
+                Event::Busy(busy) => app.busy = busy,
                 Event::Stopped => app.device_stopped = true,
             }
         }
@@ -122,24 +171,180 @@ fn run(terminal: &mut ratatui::DefaultTerminal, bp: BusPirate, target: Target) -
             && let TermEvent::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            match key.code {
-                // Ctrl-C is a key event once the terminal is in raw mode, not a
-                // signal, so it has to be handled here to mean anything.
-                KeyCode::Char('q') | KeyCode::Esc => app.running = false,
-                KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
-                    app.running = false;
-                }
-                KeyCode::Char('1') => app.panel = Panel::Pins,
-                KeyCode::Char('2') => app.panel = Panel::I2c,
-                KeyCode::Char('3') => app.panel = Panel::Uart,
-                KeyCode::Char('4') => app.panel = Panel::Log,
-                _ => {}
-            }
+            handle_key(&mut app, &device, key);
         }
     }
 
-    // Dropping the device asks its thread to stop and waits for it, which
+    // Stops the thread and waits for it, which puts the supply back and
     // releases the serial port before the process exits.
-    drop(device);
-    Ok(())
+    notes.extend(device.shutdown());
+    Ok(notes)
+}
+
+fn handle_key(app: &mut App, device: &Device, key: KeyEvent) {
+    // Ctrl-C is a key event once the terminal is in raw mode, not a signal, so
+    // it has to be handled here to mean anything. It works everywhere,
+    // including inside a prompt and the UART input.
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        app.running = false;
+        return;
+    }
+
+    if app.prompt.is_some() {
+        handle_prompt_key(app, device, key);
+        return;
+    }
+
+    // Clearing on any keypress: a stale message next to a fresh action reads as
+    // though the action failed.
+    app.note = None;
+
+    // The UART panel takes printable keys for its input line, so panel
+    // switching there is tab only. Everywhere else the number keys work too.
+    let typing = app.panel == Panel::Uart;
+
+    match key.code {
+        KeyCode::Tab => app.panel = app.panel.next(),
+        _ if typing => handle_uart_key(app, device, key),
+        KeyCode::Char('q') | KeyCode::Esc => app.running = false,
+        KeyCode::Char('1') => app.panel = Panel::Pins,
+        KeyCode::Char('2') => app.panel = Panel::I2c,
+        KeyCode::Char('3') => app.panel = Panel::Uart,
+        KeyCode::Char('4') => app.panel = Panel::Log,
+        _ => match app.panel {
+            Panel::Pins => handle_pins_key(app, device, key),
+            Panel::I2c => handle_i2c_key(app, device, key),
+            Panel::Uart | Panel::Log => {}
+        },
+    }
+}
+
+fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
+    let Some(prompt) = &mut app.prompt else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => app.prompt = None,
+        KeyCode::Backspace => {
+            prompt.input.pop();
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() => prompt.input.push(c),
+        KeyCode::Enter => {
+            let kind = prompt.kind;
+            let value: Result<u32, _> = prompt.input.parse();
+            app.prompt = None;
+            match (kind, value) {
+                (PromptKind::SupplyMillivolts, Ok(millivolts)) => {
+                    // Checked again on the device thread; doing it here too
+                    // means the refusal appears instantly rather than after a
+                    // round trip.
+                    match buspiratelib::safety::check_supply_mv(millivolts) {
+                        Ok(()) => device.send(Command::SetSupply {
+                            millivolts,
+                            milliamps: 300,
+                        }),
+                        Err(message) => app.error = Some(message),
+                    }
+                }
+                (PromptKind::UartBaud, Ok(baud)) if baud > 0 => {
+                    app.uart.baud = baud;
+                    if app.uart.connected {
+                        device.send(Command::UartEnter { baud });
+                    }
+                }
+                (_, _) => app.error = Some("not a number".to_string()),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_pins_key(app: &mut App, device: &Device, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up => app.selected_pin = app.selected_pin.saturating_sub(1),
+        KeyCode::Down => {
+            app.selected_pin = (app.selected_pin + 1).min(buspiratelib::safety::PIN_COUNT - 1);
+        }
+        KeyCode::Char('h') => device.send(Command::SetPin {
+            pin: app.selected_pin,
+            level: Some(true),
+        }),
+        KeyCode::Char('l') => device.send(Command::SetPin {
+            pin: app.selected_pin,
+            level: Some(false),
+        }),
+        KeyCode::Char('i') => device.send(Command::SetPin {
+            pin: app.selected_pin,
+            level: None,
+        }),
+        KeyCode::Char('p') => {
+            app.prompt = Some(Prompt {
+                label: "supply mV".to_string(),
+                input: "3300".to_string(),
+                kind: PromptKind::SupplyMillivolts,
+            })
+        }
+        KeyCode::Char('o') => device.send(Command::SupplyOff),
+        KeyCode::Char('u') => {
+            let on = app
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.status.pullup_enabled);
+            device.send(Command::Pullups(!on));
+        }
+        _ => {}
+    }
+}
+
+fn handle_i2c_key(app: &mut App, device: &Device, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('s') => {
+            app.i2c.found = None;
+            device.send(Command::I2cScan { power: false });
+        }
+        KeyCode::Char('P') => {
+            app.i2c.found = None;
+            device.send(Command::I2cScan { power: true });
+        }
+        _ => {}
+    }
+}
+
+fn handle_uart_key(app: &mut App, device: &Device, key: KeyEvent) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('h') if control => {
+            app.uart.hex = !app.uart.hex;
+        }
+        KeyCode::Char('l') if control => app.uart.scrollback.clear(),
+        KeyCode::Char('b') if control => {
+            app.prompt = Some(Prompt {
+                label: "baud".to_string(),
+                input: app.uart.baud.to_string(),
+                kind: PromptKind::UartBaud,
+            })
+        }
+        KeyCode::Enter => {
+            if !app.uart.connected {
+                // First Enter connects. Entering the mode is deferred until now
+                // rather than done on panel switch, so simply looking at the
+                // panel does not knock the device out of whatever mode it is in.
+                device.send(Command::UartEnter {
+                    baud: app.uart.baud,
+                });
+                app.uart.connected = true;
+                return;
+            }
+            let text = std::mem::take(&mut app.uart.input);
+            let mut bytes = text.clone().into_bytes();
+            bytes.extend_from_slice(app.uart.line_ending.as_bytes());
+            device.send(Command::UartWrite(bytes));
+            app.push_uart(true, text);
+        }
+        KeyCode::Backspace => {
+            app.uart.input.pop();
+        }
+        KeyCode::Char(c) if !control => app.uart.input.push(c),
+        _ => {}
+    }
 }

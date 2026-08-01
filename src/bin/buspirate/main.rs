@@ -434,36 +434,19 @@ fn run(cli: &Cli, out: &Output) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Lowest voltage the regulator will actually produce, and the ceiling.
-const MIN_SUPPLY_MV: u32 = 800;
-const MAX_SUPPLY_MV: u32 = 5000;
-
 /// Argument rules that do not need a device. Each exists because the
 /// underlying behaviour has already misled someone.
 fn validate(command: &Command) -> Result<(), CliError> {
     match command {
         Command::Power(PowerCmd::On { millivolts, .. }) => {
-            // The firmware accepts 0, ignores it, applies its own ~3.3 V
-            // default and reports success — so passing it through would
-            // energise the rail while the user believed it was off.
-            if *millivolts == 0 {
-                return Err(CliError::Usage(
-                    "0 mV is not \"off\": the firmware substitutes its own ~3.3 V default \
-                     and reports success. Use `buspirate power off`."
-                        .to_string(),
-                ));
-            }
-            if !(MIN_SUPPLY_MV..=MAX_SUPPLY_MV).contains(millivolts) {
-                return Err(CliError::Usage(format!(
-                    "{millivolts} mV is outside the supply's \
-                     {MIN_SUPPLY_MV}-{MAX_SUPPLY_MV} mV range"
-                )));
-            }
-            Ok(())
+            // Shared with the TUI so the two cannot drift; see src/safety.rs
+            // for why zero is refused rather than passed through.
+            buspiratelib::safety::check_supply_mv(*millivolts)
+                .map_err(|e| CliError::Usage(format!("{e} Use `buspirate power off`.")))
         }
-        Command::Pins(PinsCmd::Set { pin, .. }) if *pin > 7 => Err(CliError::Usage(format!(
-            "pin {pin} is out of range; the Bus Pirate has IO0-IO7"
-        ))),
+        Command::Pins(PinsCmd::Set { pin, .. }) => {
+            buspiratelib::safety::check_pin(*pin).map_err(CliError::Usage)
+        }
 
         // Everything below parses user input. Doing it here rather than in the
         // command bodies means a typo reports the typo, not "no Bus Pirate
@@ -693,10 +676,6 @@ mod commands {
         }
     }
 
-    /// Every address answering means the bus is floating, not that 112 devices
-    /// are present. SDA with no pull-up reads as an acknowledgement.
-    const FLOATING_BUS_THRESHOLD: usize = 16;
-
     pub fn i2c(bp: &mut BusPirate, out: &Output, speed: u32, cmd: &I2cCmd) -> Result<(), CliError> {
         let config = I2cConfig {
             speed_hz: speed,
@@ -754,7 +733,7 @@ mod commands {
                 let powered = bp.status()?;
                 out.i2c_scan(
                     &found,
-                    found.len() >= FLOATING_BUS_THRESHOLD,
+                    buspiratelib::safety::looks_floating(found.len()),
                     powered.psu.enabled,
                     powered.pullup_enabled,
                 );

@@ -52,6 +52,7 @@ pub mod onewire;
 pub mod power;
 #[cfg(feature = "python")]
 mod python;
+pub mod safety;
 pub mod spi;
 pub mod transport;
 pub mod uart;

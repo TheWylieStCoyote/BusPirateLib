@@ -1,23 +1,29 @@
 //! Rendering. Reads only from [`App`]; never touches the device.
 
+use buspiratelib::safety;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::text::{Line as TLine, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::app::{App, Panel};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let [header, body, footer] = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Min(3),
         Constraint::Length(1),
     ])
     .areas(frame.area());
 
     draw_header(frame, header, app);
-    draw_body(frame, body, app);
+    match app.panel {
+        Panel::Pins => draw_pins(frame, body, app),
+        Panel::I2c => draw_i2c(frame, body, app),
+        Panel::Uart => draw_uart(frame, body, app),
+        Panel::Log => draw_log(frame, body, app),
+    }
     draw_footer(frame, footer, app);
 }
 
@@ -30,17 +36,15 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default().borders(Borders::ALL).title(title);
 
     let Some(snapshot) = &app.snapshot else {
-        let waiting = if app.error.is_some() {
-            "no reading"
-        } else {
-            "waiting for the first reading..."
-        };
-        frame.render_widget(Paragraph::new(waiting).block(block), area);
+        frame.render_widget(
+            Paragraph::new("waiting for the first reading...").block(block),
+            area,
+        );
         return;
     };
     let s = &snapshot.status;
 
-    let firmware = Line::from(vec![
+    let mut first = vec![
         dim("firmware "),
         Span::raw(s.firmware_git_hash.as_deref().unwrap_or("?").to_string()),
         dim("  BPIO "),
@@ -52,10 +56,16 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             "{:.1}ms",
             snapshot.round_trip.as_secs_f64() * 1000.0
         )),
-    ]);
+    ];
+    if app.busy {
+        first.push(Span::styled(
+            "  working...",
+            Style::default().fg(Color::Cyan),
+        ));
+    }
 
-    // The supply is the one field worth colouring even before general colour
-    // support: a live rail is the thing you most want to notice.
+    // The supply is the one field worth colouring: a live rail is the thing you
+    // most want to notice from across the room.
     let supply = if s.psu.enabled {
         Span::styled(
             format!(
@@ -69,17 +79,27 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("off", Style::default().fg(Color::DarkGray))
     };
 
-    let power = Line::from(vec![
+    let mut power = vec![
         dim("supply "),
         supply,
         dim("   pull-ups "),
         Span::raw(if s.pullup_enabled { "on" } else { "off" }),
-        dim("   pins "),
+    ];
+    if s.psu.current_error {
+        power.push(Span::styled(
+            "   CURRENT LIMIT TRIPPED",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let pins = TLine::from(vec![
+        dim("pins "),
         Span::raw(pin_glyphs(s.io_direction, s.io_value)),
+        dim("   (IO0 leftmost)"),
     ]);
 
-    let adc = Line::from(vec![
-        dim("adc "),
+    let adc = TLine::from(vec![
+        dim("adc  "),
         Span::raw(
             s.adc_mv
                 .iter()
@@ -91,13 +111,13 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     ]);
 
     frame.render_widget(
-        Paragraph::new(vec![firmware, power, adc]).block(block),
+        Paragraph::new(vec![TLine::from(first), TLine::from(power), pins, adc]).block(block),
         area,
     );
 }
 
-/// Filled = driven high, hollow = driven low, half = input. Reading a bit
-/// pattern off eight characters is faster than off two hex bytes.
+/// Filled = driven high, hollow = driven low, half = input reading high.
+/// Eight glyphs are quicker to read than two hex bytes.
 fn pin_glyphs(direction: u8, value: u8) -> String {
     (0..8)
         .map(|pin| {
@@ -109,28 +129,75 @@ fn pin_glyphs(direction: u8, value: u8) -> String {
                 (false, false) => '◌',
             }
         })
-        .collect()
+        .collect::<String>()
 }
 
-fn draw_body(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {} ", app.panel.title()));
-
-    let text = match app.panel {
-        // Each of these is a build-order step that has not been taken yet.
-        // Naming what is missing beats an empty box that looks broken.
-        Panel::Pins => "Pins and ADC controls: build order step 2.",
-        Panel::I2c => "I2C scan grid: build order step 3.",
-        Panel::Uart => "UART terminal: build order step 4.",
-        Panel::Log => "Log capture: build order step 5.",
+fn draw_pins(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default().borders(Borders::ALL).title(" Pins ");
+    let Some(snapshot) = &app.snapshot else {
+        frame.render_widget(Paragraph::new("waiting...").block(block), area);
+        return;
     };
+    let s = &snapshot.status;
 
-    let mut lines = vec![Line::from(dim(text))];
-    if let Some(error) = &app.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("last error: {error}"),
+    let mut lines = Vec::new();
+    for pin in 0..safety::PIN_COUNT {
+        let bit = 1 << pin;
+        let output = s.io_direction & bit != 0;
+        let high = s.io_value & bit != 0;
+        let mv = s.adc_mv.get(pin as usize).copied().unwrap_or(0);
+
+        let selected = pin == app.selected_pin;
+        let marker = if selected { "> " } else { "  " };
+        let style = if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+
+        // A bar rather than only a number: the useful question is usually
+        // "roughly what voltage", and 3.3 V rails are recognisable by shape.
+        let filled = ((mv as f64 / 3300.0) * 20.0).round().clamp(0.0, 20.0) as usize;
+        let bar: String = "█".repeat(filled) + &"·".repeat(20 - filled);
+
+        lines.push(TLine::from(vec![
+            Span::styled(
+                format!(
+                    "{marker}IO{pin}  {:<6}  {}  {:>5.3} V  ",
+                    if output { "output" } else { "input" },
+                    if output {
+                        if high { "high" } else { "low " }
+                    } else if high {
+                        "high"
+                    } else {
+                        "low "
+                    },
+                    mv as f64 / 1000.0
+                ),
+                style,
+            ),
+            dim_owned(bar),
+        ]));
+    }
+
+    lines.push(TLine::from(""));
+    lines.push(TLine::from(dim(
+        "up/down select   h drive high   l drive low   i release to input",
+    )));
+    lines.push(TLine::from(dim(
+        "p supply on (prompts for mV)   o supply off   u toggle pull-ups",
+    )));
+    // Measured, and surprising enough to be worth stating where it is read.
+    lines.push(TLine::from(dim(
+        "a driven-low pin reads about 25 mV, a floating one 60-75 mV",
+    )));
+    if !app.supply_on() {
+        // Measured: driving IO2 high reads 3.319 V with the supply on and
+        // 0.070 V without. The pin reports itself as an output either way, so
+        // without this the panel contradicts the ADC beside it.
+        lines.push(TLine::from(Span::styled(
+            " ! the supply is off, so a driven pin will not actually move: \
+             the IO buffers are unpowered",
             Style::default().fg(Color::Red),
         )));
     }
@@ -138,18 +205,268 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_i2c(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default().borders(Borders::ALL).title(" I2C ");
+    let mut lines = Vec::new();
+
+    match &app.i2c.found {
+        None => {
+            lines.push(TLine::from(dim("no scan yet.")));
+            lines.push(TLine::from(""));
+        }
+        Some(found) => {
+            lines.push(TLine::from(vec![
+                dim("     "),
+                dim("0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"),
+            ]));
+            for row in 0..8u8 {
+                let mut spans = vec![dim_owned(format!(" {:02x}  ", row * 16))];
+                for col in 0..16u8 {
+                    let address = row * 16 + col;
+                    // 0x00-0x07 and 0x78-0x7f are reserved and never probed.
+                    if !(0x08..=0x77).contains(&address) {
+                        spans.push(dim("   "));
+                    } else if found.contains(&address) {
+                        spans.push(Span::styled(
+                            format!("{address:02x} "),
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        spans.push(dim(" . "));
+                    }
+                }
+                lines.push(TLine::from(spans));
+            }
+            lines.push(TLine::from(""));
+
+            if safety::looks_floating(found.len()) {
+                // The single most misleading result this hardware produces.
+                lines.push(TLine::from(Span::styled(
+                    format!(
+                        "{} addresses answered: the bus looks unpowered.",
+                        found.len()
+                    ),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(TLine::from(dim(
+                    "with no pull-ups SDA floats and every address appears to acknowledge.",
+                )));
+                lines.push(TLine::from(dim(
+                    "press P to scan with the supply and pull-ups switched on.",
+                )));
+            } else if found.is_empty() {
+                lines.push(TLine::from(dim("nothing responded.")));
+                lines.push(TLine::from(dim(
+                    "if the bus is unpowered, press P to scan with power and pull-ups.",
+                )));
+            } else {
+                lines.push(TLine::from(format!(
+                    "{} device(s): {}",
+                    found.len(),
+                    found
+                        .iter()
+                        .map(|a| format!("0x{a:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )));
+            }
+        }
+    }
+
+    lines.push(TLine::from(""));
+    lines.push(TLine::from(dim(
+        "s scan   P scan with supply and pull-ups (left on; restored when you quit)",
+    )));
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_uart(frame: &mut Frame, area: Rect, app: &App) {
+    let warn = if app.uart.connected && !app.supply_on() {
+        1
+    } else {
+        0
+    };
+    let [scroll_area, warn_area, input_area, help_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(warn),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let title = format!(
+        " UART {} 8N1{} ",
+        app.uart.baud,
+        if app.uart.connected {
+            ""
+        } else {
+            "  (not connected)"
+        }
+    );
+
+    // Only the tail fits, and the tail is what matters in a terminal.
+    let rows = scroll_area.height.saturating_sub(2) as usize;
+    let lines: Vec<TLine> = app
+        .uart
+        .scrollback
+        .iter()
+        .rev()
+        .take(rows)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            if line.sent {
+                TLine::from(Span::styled(
+                    format!("> {}", line.text),
+                    Style::default().fg(Color::Cyan),
+                ))
+            } else {
+                TLine::from(line.text.clone())
+            }
+        })
+        .collect();
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(Wrap { trim: false }),
+        scroll_area,
+    );
+
+    if warn == 1 {
+        // Measured with a jumper from IO4 to IO5: supply off, nothing ever
+        // arrives. Silent, and identical to a broken connection.
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                format!(" ! {}", safety::UART_NEEDS_SUPPLY),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
+            warn_area,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(format!("{}_", app.uart.input))
+            .block(Block::default().borders(Borders::ALL).title(" send ")),
+        input_area,
+    );
+
+    let help = if app.uart.connected {
+        "enter send   ^H hex/text   ^B baud   ^L clear   tab panel   ^C quit"
+    } else {
+        "press enter to connect   ^B baud   tab panel   ^C quit"
+    };
+    frame.render_widget(Paragraph::new(dim(help)), help_area);
+}
+
+fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
+    let rows = area.height.saturating_sub(2) as usize;
+    let lines = app.log.with_lines(|entries| {
+        entries
+            .iter()
+            .rev()
+            .take(rows)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|entry| {
+                let colour = match entry.level {
+                    log::Level::Error => Color::Red,
+                    log::Level::Warn => Color::Yellow,
+                    log::Level::Info => Color::White,
+                    _ => Color::DarkGray,
+                };
+                TLine::from(vec![
+                    Span::styled(
+                        format!("{:<5} ", entry.level.as_str().to_lowercase()),
+                        Style::default().fg(colour),
+                    ),
+                    Span::raw(entry.message.clone()),
+                ])
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let body = if lines.is_empty() {
+        vec![TLine::from(dim(
+            "nothing yet. Actions appear here; -v adds request detail, -vv full frame dumps.",
+        ))]
+    } else {
+        lines
+    };
+
+    frame.render_widget(
+        Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(" Log ")),
+        area,
+    );
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    if let Some(prompt) = &app.prompt {
+        frame.render_widget(
+            Paragraph::new(TLine::from(vec![
+                Span::styled(
+                    format!(" {} ", prompt.label),
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ),
+                Span::raw(format!(" {}_", prompt.input)),
+                dim("   enter confirm   esc cancel"),
+            ])),
+            area,
+        );
+        return;
+    }
+
+    if let Some(error) = &app.error {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                format!(" {error}"),
+                Style::default().fg(Color::Red),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    if app.device_stopped {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                " the device thread has stopped; press q to exit",
+                Style::default().fg(Color::Red),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    if let Some(note) = &app.note {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                format!(" {note}"),
+                Style::default().fg(Color::Green),
+            ))),
+            area,
+        );
+        return;
+    }
+
     let mut spans = Vec::new();
     for (index, panel) in Panel::ALL.iter().enumerate() {
-        let label = format!(" [{}]{} ", index + 1, panel.title().to_lowercase());
+        let label = format!(" {}:{} ", index + 1, panel.title());
         spans.push(if *panel == app.panel {
             Span::styled(label, Style::default().add_modifier(Modifier::REVERSED))
         } else {
             dim_owned(label)
         });
     }
-    spans.push(dim("  [q]uit"));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    // The UART panel eats printable keys, so tab is the escape hatch that
+    // always works. Saying so is cheaper than a user getting stuck.
+    spans.push(dim("  tab next   ^C quit"));
+    frame.render_widget(Paragraph::new(TLine::from(spans)), area);
 }
 
 fn dim(text: &str) -> Span<'_> {

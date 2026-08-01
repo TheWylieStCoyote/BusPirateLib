@@ -45,6 +45,7 @@ mod bpio_generated;
 
 pub mod device;
 pub mod error;
+pub mod hex;
 pub mod i2c;
 pub mod led;
 pub mod logic;

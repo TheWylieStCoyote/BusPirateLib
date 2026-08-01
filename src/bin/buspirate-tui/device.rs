@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use buspiratelib::i2c::I2cConfig;
 use buspiratelib::power::PsuStatus;
 use buspiratelib::safety;
+use buspiratelib::spi::{SpiConfig, SpiMode};
 use buspiratelib::uart::UartConfig;
 use buspiratelib::{BusPirate, Status};
 
@@ -59,6 +60,20 @@ impl Command {
                     }
                 )
             }
+            Command::SpiEnter { speed_hz, mode } => {
+                format!("enter SPI at {speed_hz} Hz, mode {mode}")
+            }
+            Command::SpiTransfer {
+                write,
+                read_length,
+                duplex,
+            } => {
+                if *duplex {
+                    format!("spi duplex transfer of {} bytes", write.len())
+                } else {
+                    format!("spi write {} bytes, read {read_length}", write.len())
+                }
+            }
             Command::UartEnter { baud } => format!("enter UART at {baud} baud"),
             Command::UartWrite(bytes) => format!("uart transmit {} bytes", bytes.len()),
         }
@@ -82,6 +97,18 @@ pub enum Command {
     I2cScan {
         power: bool,
     },
+    /// Enter SPI mode and stay there.
+    SpiEnter {
+        speed_hz: u32,
+        mode: u8,
+    },
+    /// One SPI transaction. `duplex` uses the firmware's simultaneous
+    /// bidirectional path; otherwise it writes then clocks `read_length` bytes.
+    SpiTransfer {
+        write: Vec<u8>,
+        read_length: usize,
+        duplex: bool,
+    },
     /// Enter UART mode and stay there, so later writes cost one round trip.
     UartEnter {
         baud: u32,
@@ -96,6 +123,8 @@ pub enum Event {
     /// Something worth telling the user that is not an error.
     Note(String),
     ScanResult(Vec<u8>),
+    /// Bytes returned by an SPI transaction.
+    SpiResult(Vec<u8>),
     /// Bytes that arrived on UART RX without being asked for.
     UartRx(Vec<u8>),
     /// A long operation started or finished, so the UI can say it is busy.
@@ -301,6 +330,41 @@ impl Worker {
                 // listening for pushes that can no longer arrive.
                 self.uart_active = false;
                 self.scan(power)
+            }
+
+            Command::SpiEnter { speed_hz, mode } => {
+                // Entering SPI ends UART mode on the device.
+                self.uart_active = false;
+                let config = SpiConfig {
+                    speed_hz,
+                    mode: match mode {
+                        1 => SpiMode::Mode1,
+                        2 => SpiMode::Mode2,
+                        3 => SpiMode::Mode3,
+                        _ => SpiMode::Mode0,
+                    },
+                    ..Default::default()
+                };
+                self.bp.spi(config).map(|_| ())
+            }
+
+            Command::SpiTransfer {
+                write,
+                read_length,
+                duplex,
+            } => {
+                let result = if duplex {
+                    self.bp.spi_transfer(&write, true)
+                } else {
+                    self.bp.spi_exchange(&write, read_length, true, true)
+                };
+                match result {
+                    Ok(data) => {
+                        let _ = self.events.send(Event::SpiResult(data));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
 
             Command::UartEnter { baud } => {

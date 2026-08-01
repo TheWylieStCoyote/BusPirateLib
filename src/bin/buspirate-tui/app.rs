@@ -13,17 +13,19 @@ const UART_SCROLLBACK: usize = 2000;
 pub enum Panel {
     Pins,
     I2c,
+    Spi,
     Uart,
     Log,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 4] = [Panel::Pins, Panel::I2c, Panel::Uart, Panel::Log];
+    pub const ALL: [Panel; 5] = [Panel::Pins, Panel::I2c, Panel::Spi, Panel::Uart, Panel::Log];
 
     pub fn title(self) -> &'static str {
         match self {
             Panel::Pins => "Pins",
             Panel::I2c => "I2C",
+            Panel::Spi => "SPI",
             Panel::Uart => "UART",
             Panel::Log => "Log",
         }
@@ -49,11 +51,28 @@ pub struct Prompt {
 pub enum PromptKind {
     SupplyMillivolts,
     UartBaud,
+    SpiReadLength,
+    SpiSpeed,
 }
 
 pub struct I2cState {
     /// Addresses that answered the last scan, or `None` before one is run.
     pub found: Option<Vec<u8>>,
+}
+
+pub struct SpiState {
+    pub speed_hz: u32,
+    /// Clock polarity and phase, 0-3.
+    pub mode: u8,
+    /// True once the device has been put into SPI mode.
+    pub connected: bool,
+    /// Full duplex rather than write-then-read. Available because the firmware
+    /// exposes it through `start_alt`; see src/spi.rs.
+    pub duplex: bool,
+    /// Bytes to clock out after the write, when not in duplex mode.
+    pub read_length: usize,
+    pub input: String,
+    pub history: VecDeque<Line>,
 }
 
 pub struct UartState {
@@ -86,6 +105,11 @@ pub struct App {
     /// Last failure. Kept rather than shown once and lost: a poll that fails
     /// intermittently is exactly the thing you need to still be able to read.
     pub error: Option<String>,
+    /// A complaint about what was just typed. Separate from `error` because
+    /// that one is cleared by the next successful poll, which happens within
+    /// 200 ms — long enough to see the message flash and not read it. This one
+    /// survives until the next keypress.
+    pub usage: Option<String>,
     pub note: Option<String>,
     pub panel: Panel,
     pub running: bool,
@@ -97,6 +121,7 @@ pub struct App {
     /// Which pin the Pins panel acts on.
     pub selected_pin: u8,
     pub i2c: I2cState,
+    pub spi: SpiState,
     pub uart: UartState,
     pub log: LogBuffer,
 }
@@ -107,6 +132,7 @@ impl App {
             target,
             snapshot: None,
             error: None,
+            usage: None,
             note: None,
             panel: Panel::Pins,
             running: true,
@@ -115,6 +141,15 @@ impl App {
             prompt: None,
             selected_pin: 0,
             i2c: I2cState { found: None },
+            spi: SpiState {
+                speed_hz: 1_000_000,
+                mode: 0,
+                connected: false,
+                duplex: true,
+                read_length: 4,
+                input: String::new(),
+                history: VecDeque::new(),
+            },
             uart: UartState {
                 baud: 115_200,
                 connected: false,
@@ -134,6 +169,13 @@ impl App {
     /// silently sees nothing — the IO buffers are unpowered.
     pub fn supply_on(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.status.psu.enabled)
+    }
+
+    pub fn push_spi(&mut self, sent: bool, text: String) {
+        if self.spi.history.len() == UART_SCROLLBACK {
+            self.spi.history.pop_front();
+        }
+        self.spi.history.push_back(Line { sent, text });
     }
 
     pub fn push_uart(&mut self, sent: bool, text: String) {

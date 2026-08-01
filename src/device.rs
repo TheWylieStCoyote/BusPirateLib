@@ -426,6 +426,29 @@ impl BusPirate {
     ///
     /// Low-level entry point shared by [`crate::spi::Spi`] and the Python
     /// bindings.
+    /// One simultaneous bidirectional SPI transfer: every byte written yields
+    /// a byte read, in the same clock cycles.
+    ///
+    /// This uses `start_alt`, which the schema describes only as an "alternate
+    /// start condition". In the firmware's SPI handler it selects a different
+    /// write loop, one that captures the received byte for each byte sent
+    /// (`bpio_spi.c`) — so full duplex was always available and this crate
+    /// simply never asked for it.
+    ///
+    /// `start_alt` also asserts chip select, so a transfer always begins with
+    /// CS active; `stop` controls whether it is released afterwards.
+    pub fn spi_transfer(&mut self, write: &[u8], stop: bool) -> Result<Vec<u8>> {
+        self.check_limits(write.len(), write.len())?;
+
+        self.transfer(DataRequestT {
+            start_alt: true,
+            data_write: (!write.is_empty()).then(|| write.to_vec()),
+            bytes_read: 0,
+            stop_alt: stop,
+            ..Default::default()
+        })
+    }
+
     pub fn spi_exchange(
         &mut self,
         write: &[u8],

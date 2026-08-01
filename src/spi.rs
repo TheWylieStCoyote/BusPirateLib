@@ -2,13 +2,20 @@
 //!
 //! # Half-duplex only
 //!
-//! BPIO2's `DataRequest` carries a write buffer and a read *count*, so the
-//! Bus Pirate always writes first and then clocks out the requested number of
-//! read bytes. There is no way to express a simultaneous bidirectional
-//! transfer, so [`Operation::Transfer`] and [`Operation::TransferInPlace`]
-//! return [`Error::FullDuplexUnsupported`]. Write-then-read is what flash
-//! chips, EEPROMs, displays and most register-based parts actually use, so
-//! this covers the common cases.
+//! BPIO2's `DataRequest` carries a write buffer and a read *count*, which reads
+//! as write-then-read only — and this crate treated full duplex as impossible
+//! on that basis, returning `Error::FullDuplexUnsupported`. That was wrong.
+//!
+//! The firmware's SPI handler branches on `start_alt`, a flag the schema
+//! describes only as an "alternate start condition", into a write loop that
+//! captures the received byte for every byte sent (`bpio_spi.c`). Full duplex
+//! was available the whole time; nothing here asked for it. Confirmed against
+//! hardware with a CDO-to-CDI loopback on IO7 and IO4: `de ad be ef` written,
+//! `de ad be ef` read back in the same clocks.
+//!
+//! So [`Spi::transfer`] and the `SpiBus` transfer methods work. The one catch
+//! is that `start_alt` also asserts chip select, so a duplex transfer always
+//! selects, which matters only for callers driving CS themselves.
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -130,6 +137,21 @@ impl<'a> Spi<'a> {
         self.write_read(&[], buf)
     }
 
+    /// Simultaneous bidirectional transfer: `data` is clocked out while the
+    /// same number of bytes is clocked in, and the received bytes are returned.
+    ///
+    /// Chip select is asserted for the transfer and released at the end.
+    pub fn transfer(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let read = self.bp.spi_transfer(data, true)?;
+        if read.len() != data.len() {
+            return Err(Error::ShortRead {
+                got: read.len(),
+                expected: data.len(),
+            });
+        }
+        Ok(read)
+    }
+
     /// One BPIO2 `DataRequest`. `start`/`stop` drive chip select.
     fn exchange(
         &mut self,
@@ -206,14 +228,42 @@ impl embedded_hal::spi::SpiBus<u8> for SpiBusHandle<'_> {
         Ok(())
     }
 
-    /// Not expressible: BPIO2 carries a write buffer and a read *count*, so the
-    /// device always writes then reads. See the module docs.
-    fn transfer(&mut self, _read: &mut [u8], _write: &[u8]) -> Result<()> {
-        Err(Error::FullDuplexUnsupported)
+    /// Simultaneous bidirectional transfer.
+    ///
+    /// Per the trait, this clocks `max(read.len(), write.len())` bytes; a short
+    /// `write` is padded with `0xff`, which is what the firmware idles at, and
+    /// received bytes past `read.len()` are discarded.
+    ///
+    /// **Chip select is asserted** for the duration, unavoidably: the firmware
+    /// couples full duplex to `start_alt`, which also selects. It is not
+    /// released, so an enclosing `SpiDevice` transaction still frames things
+    /// correctly, but a caller driving CS itself should know it is touched.
+    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<()> {
+        let clocked = read.len().max(write.len());
+        let mut out = vec![0xff; clocked];
+        out[..write.len()].copy_from_slice(write);
+
+        let data = self.bp.spi_transfer(&out, false)?;
+        if data.len() != clocked {
+            return Err(Error::ShortRead {
+                got: data.len(),
+                expected: clocked,
+            });
+        }
+        read.copy_from_slice(&data[..read.len()]);
+        Ok(())
     }
 
-    fn transfer_in_place(&mut self, _words: &mut [u8]) -> Result<()> {
-        Err(Error::FullDuplexUnsupported)
+    fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<()> {
+        let data = self.bp.spi_transfer(words, false)?;
+        if data.len() != words.len() {
+            return Err(Error::ShortRead {
+                got: data.len(),
+                expected: words.len(),
+            });
+        }
+        words.copy_from_slice(&data);
+        Ok(())
     }
 
     /// Nothing is buffered on the host side — each call is a complete round

@@ -21,6 +21,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     match app.panel {
         Panel::Pins => draw_pins(frame, body, app),
         Panel::I2c => draw_i2c(frame, body, app),
+        Panel::Spi => draw_spi(frame, body, app),
         Panel::Uart => draw_uart(frame, body, app),
         Panel::Log => draw_log(frame, body, app),
     }
@@ -283,6 +284,103 @@ fn draw_i2c(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_spi(frame: &mut Frame, area: Rect, app: &App) {
+    let warn = u16::from(app.spi.connected && !app.supply_on());
+    let [history_area, warn_area, input_area, help_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(warn),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let title = format!(
+        " SPI {} Hz  mode {}  {}{} ",
+        app.spi.speed_hz,
+        app.spi.mode,
+        if app.spi.duplex {
+            "full duplex".to_string()
+        } else {
+            format!("write then read {}", app.spi.read_length)
+        },
+        if app.spi.connected {
+            ""
+        } else {
+            "  (not connected)"
+        }
+    );
+
+    let rows = history_area.height.saturating_sub(2) as usize;
+    let lines: Vec<TLine> = app
+        .spi
+        .history
+        .iter()
+        .rev()
+        .take(rows)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let (prefix, colour) = if line.sent {
+                ("> ", Color::Cyan)
+            } else {
+                ("< ", Color::Green)
+            };
+            TLine::from(Span::styled(
+                format!("{prefix}{}", line.text),
+                Style::default().fg(colour),
+            ))
+        })
+        .collect();
+
+    let body = if lines.is_empty() {
+        vec![
+            TLine::from(dim(
+                "type hex and press enter. SPI has nothing to discover —",
+            )),
+            TLine::from(dim(
+                "no addresses to scan, no unsolicited data — so this is a",
+            )),
+            TLine::from(dim(
+                "transfer console. ^J sends 9f, the near-universal flash",
+            )),
+            TLine::from(dim("JEDEC ID probe.")),
+        ]
+    } else {
+        lines
+    };
+
+    frame.render_widget(
+        Paragraph::new(body)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(Wrap { trim: false }),
+        history_area,
+    );
+
+    if warn == 1 {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                " ! the supply is off, so nothing will be clocked: the IO buffers are unpowered",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
+            warn_area,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(format!("{}_", app.spi.input))
+            .block(Block::default().borders(Borders::ALL).title(" send (hex) ")),
+        input_area,
+    );
+
+    let help = if app.spi.connected {
+        "enter transfer   ^D duplex   ^R read len   ^M mode   ^S speed   ^J jedec   ^L clear"
+    } else {
+        "press enter to connect   ^M mode   ^S speed   tab panel   ^C quit"
+    };
+    frame.render_widget(Paragraph::new(dim(help)), help_area);
+}
+
 fn draw_uart(frame: &mut Frame, area: Rect, app: &App) {
     let warn = if app.uart.connected && !app.supply_on() {
         1
@@ -416,6 +514,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 Span::raw(format!(" {}_", prompt.input)),
                 dim("   enter confirm   esc cancel"),
             ])),
+            area,
+        );
+        return;
+    }
+
+    // Ahead of `error`: a complaint about what was just typed is more use than
+    // a device error the user has probably already seen.
+    if let Some(usage) = &app.usage {
+        frame.render_widget(
+            Paragraph::new(TLine::from(Span::styled(
+                format!(" {usage}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
             area,
         );
         return;

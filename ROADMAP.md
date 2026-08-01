@@ -43,7 +43,7 @@ with BusPirate('/dev/ttyACM2') as bp:
     bp.enter_mode('HiZ')"
 ```
 
-**Published docs and firmware disagree, repeatedly.** Ten cases so far, each
+**Published docs and firmware disagree, repeatedly.** Eleven cases so far, each
 found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 
 | Finding | Consequence |
@@ -58,6 +58,14 @@ found only by reading `DangerousPrototypes/BusPirate5-firmware`:
 | Unsolicited `is_async` push is emitted **only while no request is outstanding** (`bpio.c:790`) | polling to monitor a line suppresses the data it is polling for |
 | **The IO pins do nothing unless the supply is on** — the direction buffers are unpowered otherwise | UART never drives or receives, and a pin set high stays at 0.07 V while still reporting itself as an output |
 | A spurious `0x00` **intermittently** precedes unsolicited UART data | a monitor shows a leading NUL that nobody transmitted |
+| SPI **full duplex is available** via `start_alt`, described in the schema only as an "alternate start condition" | this crate returned `FullDuplexUnsupported` for two years' worth of an API that always worked |
+
+The SPI one is the clearest case yet for reading the firmware first. The schema
+field name says nothing; `bpio_spi.c` branches on it into a write loop that
+captures a received byte per byte sent. Verified with a CDO-to-CDI loopback on
+IO7 and IO4: `de ad be ef` written, `de ad be ef` read back in the same clocks.
+`embedded_hal::spi::SpiBus::transfer` and `transfer_in_place` now work, and
+`SpiBus` has been exercised against hardware for the first time.
 
 Both of the last two were measured with a jumper from IO4 to IO5, not read out
 of source. With the supply off no byte ever arrives; with it on the loopback is

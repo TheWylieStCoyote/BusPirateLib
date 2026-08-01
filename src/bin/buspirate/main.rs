@@ -9,7 +9,6 @@ use std::process::ExitCode;
 use buspiratelib::{BusPirate, Error};
 use clap::{Parser, Subcommand};
 
-mod hex;
 mod output;
 mod signal;
 use output::Output;
@@ -453,12 +452,12 @@ fn validate(command: &Command) -> Result<(), CliError> {
         // found" — and it can be exercised without hardware.
         Command::I2c { cmd, .. } => match cmd {
             I2cCmd::Write { address, bytes } | I2cCmd::Xfer { address, bytes, .. } => {
-                hex::parse_address(address).map_err(CliError::Usage)?;
-                hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                buspiratelib::hex::parse_address(address).map_err(CliError::Usage)?;
+                buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 Ok(())
             }
             I2cCmd::Read { address, .. } => {
-                hex::parse_address(address).map_err(CliError::Usage)?;
+                buspiratelib::hex::parse_address(address).map_err(CliError::Usage)?;
                 Ok(())
             }
             I2cCmd::Scan { .. } => Ok(()),
@@ -470,7 +469,7 @@ fn validate(command: &Command) -> Result<(), CliError> {
             }
             match cmd {
                 SpiCmd::Write { bytes } | SpiCmd::Xfer { bytes, .. } => {
-                    hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                    buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 }
                 SpiCmd::Read { .. } => {}
             }
@@ -479,7 +478,7 @@ fn validate(command: &Command) -> Result<(), CliError> {
 
         Command::Uart { cmd, .. } => {
             if let UartCmd::Write { data, hex: true } = cmd {
-                hex::parse_bytes(data).map_err(CliError::Usage)?;
+                buspiratelib::hex::parse_bytes(data).map_err(CliError::Usage)?;
             }
             // A zero window would spin without ever giving the device a
             // chance to speak.
@@ -496,7 +495,7 @@ fn validate(command: &Command) -> Result<(), CliError> {
         Command::OneWire {
             cmd: OneWireCmd::Xfer { bytes, .. },
         } => {
-            hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+            buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
             Ok(())
         }
 
@@ -508,7 +507,7 @@ fn validate(command: &Command) -> Result<(), CliError> {
                 ));
             }
             for colour in colours {
-                hex::parse_rgb(colour).map_err(CliError::Usage)?;
+                buspiratelib::hex::parse_rgb(colour).map_err(CliError::Usage)?;
             }
             Ok(())
         }
@@ -740,14 +739,14 @@ mod commands {
                 Ok(())
             }
             I2cCmd::Write { address, bytes } => {
-                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
-                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let address = buspiratelib::hex::parse_address(address).map_err(CliError::Usage)?;
+                let data = buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 bp.i2c(config)?.write(address, &data)?;
                 out.note(&format!("wrote {} bytes to 0x{address:02x}", data.len()));
                 Ok(())
             }
             I2cCmd::Read { address, count } => {
-                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
+                let address = buspiratelib::hex::parse_address(address).map_err(CliError::Usage)?;
                 let mut buf = vec![0u8; *count];
                 bp.i2c(config)?.read(address, &mut buf)?;
                 out.bytes(&buf);
@@ -758,8 +757,8 @@ mod commands {
                 bytes,
                 read,
             } => {
-                let address = crate::hex::parse_address(address).map_err(CliError::Usage)?;
-                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let address = buspiratelib::hex::parse_address(address).map_err(CliError::Usage)?;
+                let data = buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 let mut buf = vec![0u8; *read];
                 bp.i2c(config)?.write_read(address, &data, &mut buf)?;
                 out.bytes(&buf);
@@ -794,7 +793,7 @@ mod commands {
 
         match cmd {
             SpiCmd::Write { bytes } => {
-                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let data = buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 bp.spi(config)?.write(&data)?;
                 out.note(&format!("wrote {} bytes", data.len()));
                 Ok(())
@@ -806,7 +805,7 @@ mod commands {
                 Ok(())
             }
             SpiCmd::Xfer { bytes, read } => {
-                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let data = buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 let mut buf = vec![0u8; *read];
                 bp.spi(config)?.write_read(&data, &mut buf)?;
                 out.bytes(&buf);
@@ -829,7 +828,7 @@ mod commands {
         match cmd {
             UartCmd::Write { data, hex } => {
                 let bytes = if *hex {
-                    crate::hex::parse_bytes(data).map_err(CliError::Usage)?
+                    buspiratelib::hex::parse_bytes(data).map_err(CliError::Usage)?
                 } else {
                     unescape(&data.join(" ")).into_bytes()
                 };
@@ -915,7 +914,7 @@ mod commands {
                 Ok(())
             }
             OneWireCmd::Xfer { bytes, read } => {
-                let data = crate::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
+                let data = buspiratelib::hex::parse_bytes(bytes).map_err(CliError::Usage)?;
                 let mut buf = vec![0u8; *read];
                 bp.onewire()?.transfer(&data, &mut buf)?;
                 out.bytes(&buf);
@@ -944,7 +943,7 @@ mod commands {
 
         let pixels: Result<Vec<Rgb>, String> = colours
             .iter()
-            .map(|c| crate::hex::parse_rgb(c).map(|(r, g, b)| Rgb::new(r, g, b)))
+            .map(|c| buspiratelib::hex::parse_rgb(c).map(|(r, g, b)| Rgb::new(r, g, b)))
             .collect();
         let pixels = pixels.map_err(CliError::Usage)?;
 

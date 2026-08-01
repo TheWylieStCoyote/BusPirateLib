@@ -159,6 +159,15 @@ fn run(
                     app.note = Some(message);
                 }
                 Event::ScanResult(found) => app.i2c.found = Some(found),
+                Event::SpiResult(data) => {
+                    let hex = data
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let decoded = jedec_note(&data);
+                    app.push_spi(false, format!("{hex}{decoded}"));
+                }
                 Event::UartRx(bytes) => app.push_uart_rx(&bytes),
                 Event::Busy(busy) => app.busy = busy,
                 Event::Stopped => app.device_stopped = true,
@@ -198,23 +207,26 @@ fn handle_key(app: &mut App, device: &Device, key: KeyEvent) {
     // Clearing on any keypress: a stale message next to a fresh action reads as
     // though the action failed.
     app.note = None;
+    app.usage = None;
 
-    // The UART panel takes printable keys for its input line, so panel
-    // switching there is tab only. Everywhere else the number keys work too.
-    let typing = app.panel == Panel::Uart;
+    // The UART and SPI panels take printable keys for their input lines, so
+    // panel switching there is tab only. Elsewhere the number keys work too.
+    let typing = matches!(app.panel, Panel::Uart | Panel::Spi);
 
     match key.code {
         KeyCode::Tab => app.panel = app.panel.next(),
+        _ if typing && app.panel == Panel::Spi => handle_spi_key(app, device, key),
         _ if typing => handle_uart_key(app, device, key),
         KeyCode::Char('q') | KeyCode::Esc => app.running = false,
         KeyCode::Char('1') => app.panel = Panel::Pins,
         KeyCode::Char('2') => app.panel = Panel::I2c,
-        KeyCode::Char('3') => app.panel = Panel::Uart,
-        KeyCode::Char('4') => app.panel = Panel::Log,
+        KeyCode::Char('3') => app.panel = Panel::Spi,
+        KeyCode::Char('4') => app.panel = Panel::Uart,
+        KeyCode::Char('5') => app.panel = Panel::Log,
         _ => match app.panel {
             Panel::Pins => handle_pins_key(app, device, key),
             Panel::I2c => handle_i2c_key(app, device, key),
-            Panel::Uart | Panel::Log => {}
+            Panel::Spi | Panel::Uart | Panel::Log => {}
         },
     }
 }
@@ -243,7 +255,19 @@ fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
                             millivolts,
                             milliamps: 300,
                         }),
-                        Err(message) => app.error = Some(message),
+                        Err(message) => app.usage = Some(message),
+                    }
+                }
+                (PromptKind::SpiReadLength, Ok(length)) => {
+                    app.spi.read_length = length as usize;
+                }
+                (PromptKind::SpiSpeed, Ok(speed)) if speed > 0 => {
+                    app.spi.speed_hz = speed;
+                    if app.spi.connected {
+                        device.send(Command::SpiEnter {
+                            speed_hz: speed,
+                            mode: app.spi.mode,
+                        });
                     }
                 }
                 (PromptKind::UartBaud, Ok(baud)) if baud > 0 => {
@@ -252,7 +276,7 @@ fn handle_prompt_key(app: &mut App, device: &Device, key: KeyEvent) {
                         device.send(Command::UartEnter { baud });
                     }
                 }
-                (_, _) => app.error = Some("not a number".to_string()),
+                (_, _) => app.usage = Some("not a number".to_string()),
             }
         }
         _ => {}
@@ -306,6 +330,106 @@ fn handle_i2c_key(app: &mut App, device: &Device, key: KeyEvent) {
             app.i2c.found = None;
             device.send(Command::I2cScan { power: true });
         }
+        _ => {}
+    }
+}
+
+/// Decode the manufacturer byte of a JEDEC ID, the one SPI reply common
+/// enough to be worth naming. Silent unless it looks like a real answer.
+fn jedec_note(data: &[u8]) -> String {
+    if data.len() < 3 || data.iter().all(|b| *b == 0xff) || data.iter().all(|b| *b == 0) {
+        return String::new();
+    }
+    let maker = match data[0] {
+        0xef => "Winbond",
+        0xc2 => "Macronix",
+        0x20 => "Micron/ST",
+        0x01 => "Spansion/Cypress",
+        0xbf => "SST",
+        0x1f => "Atmel/Adesto",
+        0x9d => "ISSI",
+        0xc8 => "GigaDevice",
+        _ => return String::new(),
+    };
+    // 2^capacity bytes, the usual encoding of the third byte.
+    let size = 1u64 << data[2];
+    format!("   ({maker}, {} KiB)", size / 1024)
+}
+
+fn handle_spi_key(app: &mut App, device: &Device, key: KeyEvent) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('d') if control => app.spi.duplex = !app.spi.duplex,
+        KeyCode::Char('l') if control => app.spi.history.clear(),
+        KeyCode::Char('m') if control => {
+            app.spi.mode = (app.spi.mode + 1) % 4;
+            if app.spi.connected {
+                device.send(Command::SpiEnter {
+                    speed_hz: app.spi.speed_hz,
+                    mode: app.spi.mode,
+                });
+            }
+        }
+        KeyCode::Char('s') if control => {
+            app.prompt = Some(Prompt {
+                label: "speed Hz".to_string(),
+                input: app.spi.speed_hz.to_string(),
+                kind: PromptKind::SpiSpeed,
+            })
+        }
+        KeyCode::Char('r') if control => {
+            app.prompt = Some(Prompt {
+                label: "read bytes".to_string(),
+                input: app.spi.read_length.to_string(),
+                kind: PromptKind::SpiReadLength,
+            })
+        }
+        // The one probe worth a shortcut: 0x9f is the JEDEC ID command on
+        // essentially every SPI flash part, so it answers "is anything there?"
+        KeyCode::Char('j') if control => {
+            if app.spi.connected {
+                app.push_spi(true, "9f   (JEDEC ID)".to_string());
+                device.send(Command::SpiTransfer {
+                    write: vec![0x9f],
+                    read_length: 3,
+                    duplex: false,
+                });
+            }
+        }
+        KeyCode::Enter => {
+            if !app.spi.connected {
+                device.send(Command::SpiEnter {
+                    speed_hz: app.spi.speed_hz,
+                    mode: app.spi.mode,
+                });
+                app.spi.connected = true;
+                return;
+            }
+            let text = std::mem::take(&mut app.spi.input);
+            // Parsed here, before anything is sent, so a typo reports the typo
+            // rather than confusing the device.
+            match buspiratelib::hex::parse_bytes(std::slice::from_ref(&text)) {
+                Ok(bytes) if bytes.is_empty() => {
+                    app.usage = Some("nothing to send".to_string());
+                }
+                Ok(bytes) => {
+                    app.push_spi(true, text);
+                    device.send(Command::SpiTransfer {
+                        write: bytes,
+                        read_length: app.spi.read_length,
+                        duplex: app.spi.duplex,
+                    });
+                }
+                Err(message) => {
+                    app.spi.input = text;
+                    app.usage = Some(message);
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            app.spi.input.pop();
+        }
+        KeyCode::Char(c) if !control => app.spi.input.push(c),
         _ => {}
     }
 }

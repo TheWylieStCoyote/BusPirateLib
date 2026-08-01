@@ -142,14 +142,16 @@ one copy rather than drifting, and so they can be tested without hardware.
 
 ## Keys
 
-Global: `tab` next panel, `^C` quit. `1`-`4` and `q` also work everywhere
-*except* the UART panel, which takes printable keys for its input line — `tab`
-is the escape hatch that always works, which is why the footer says so.
+Global: `tab` next panel, `^C` quit. `1`-`5` and `q` also work everywhere
+*except* the UART and SPI panels, which take printable keys for their input
+lines — `tab` is the escape hatch that always works, which is why the footer
+says so.
 
 | Panel | Keys |
 | --- | --- |
 | Pins | up/down select, `h` high, `l` low, `i` release to input, `p` supply on (prompts for mV), `o` supply off, `u` pull-ups |
 | I2C | `s` scan, `P` scan with supply and pull-ups |
+| SPI | `enter` connect, then type hex and `enter` to transfer; `^D` duplex/write-then-read, `^R` read length, `^M` mode, `^S` speed, `^J` JEDEC probe, `^L` clear |
 | UART | `enter` connect, then type and `enter` to send; `^H` hex/text, `^B` baud, `^L` clear |
 | Log | none; `-v` adds request detail, `-vv` full frame dumps |
 
@@ -160,6 +162,10 @@ is the escape hatch that always works, which is why the footer says so.
 3. ✅ I2C panel: the scan grid and the floating-bus warning.
 4. ✅ The UART terminal.
 5. ✅ Log panel.
+6. ✅ SPI panel — a transfer console, since SPI has nothing to discover: no
+   address space to sweep and no unsolicited data. `^J` sends `9f`, the JEDEC
+   ID command that nearly every SPI flash part answers, and the manufacturer
+   byte is decoded when it looks like a real reply.
 
 ## What hardware testing changed
 
@@ -178,6 +184,11 @@ mid-test, on a session that had the supply on. SIGTERM and SIGHUP now set a flag
 that the UI loop turns into an ordinary exit, so the restore runs — verified for
 both. SIGKILL cannot be caught and does leave the rail live; nothing can change
 that.
+
+**A typing mistake vanished before it could be read.** UI complaints shared a
+field with device errors, which the next successful poll clears — within 200 ms,
+long enough to see a flash and not read it. They are separate now, and a
+complaint survives until the next keypress.
 
 **The log panel started out looking broken.** The library logs only unusual
 events, so a healthy session produced an empty pane. The device thread now logs
